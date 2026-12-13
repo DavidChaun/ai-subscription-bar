@@ -628,7 +628,11 @@ enum AntigravityQuotaReader {
 enum GeminiQuotaReader {
     static let usagePageURL = "https://gemini.google.com/usage"
     static let webGraphQLEndpoint = "https://gemini.google.com/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery"
-    static let usageQuerySignature = "2/dWbCvkVB0X16r9NPnxifeOAAqdCqMf0xeWvau9yPy7g="
+    static let usageQuerySignature = "2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg="
+    static let cachedSignatureDefaultsKey = "geminiUsageQuerySignatureCache"
+    private static let signatureLock = NSLock()
+    private static var cachedLiveSignature: String?
+    private static let browserUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     static let oauthCredsURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".gemini/oauth_creds.json")
 
@@ -652,9 +656,29 @@ enum GeminiQuotaReader {
         return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
     }
 
-    static func readFromGeminiWeb(cookieHeader: String) throws -> Quota {
-        let variables = #"{"g1Request":{"entrypoints":["GEMINI_USAGE_SETTINGS_UPGRADE_BANNER"]},"workspaceRequest":{"recommendationsForSurfaceRequests":[]}}"#
-        let encodedSig = strictQueryEncode(usageQuerySignature)
+    private static func loadCachedSignature() -> String? {
+        signatureLock.lock()
+        defer { signatureLock.unlock() }
+        if let cachedLiveSignature, !cachedLiveSignature.isEmpty {
+            return cachedLiveSignature
+        }
+        if let stored = UserDefaults.standard.string(forKey: cachedSignatureDefaultsKey), !stored.isEmpty {
+            cachedLiveSignature = stored
+            return stored
+        }
+        return nil
+    }
+
+    private static func saveCachedSignature(_ signature: String) {
+        signatureLock.lock()
+        cachedLiveSignature = signature
+        signatureLock.unlock()
+        UserDefaults.standard.set(signature, forKey: cachedSignatureDefaultsKey)
+    }
+
+    private static func executeUsageGraphQL(signature: String, cookieHeader: String) throws -> Quota {
+        let variables = #"{"includeUsageLimits":true,"g1Request":{"entrypoints":["GEMINI_USAGE_SETTINGS_UPGRADE_BANNER","GEMINI_USAGE_SETTINGS_AI_CREDITS_UPSELL_CARD","GEMINI_USAGE_SETTINGS_UPGRADE_AND_CREDITS_BANNER"]},"workspaceRequest":{"recommendationsForSurfaceRequests":[{"recommendationSurface":{"rpOnramp":"GEMINI_CHAT_USAGE_LIMITS_UPSELL","version":"1"},"maxRecommendationCount":1}]}}"#
+        let encodedSig = strictQueryEncode(signature)
         let encodedVars = strictQueryEncode(variables)
         let candidateQueries = [
             "signature=\(encodedSig)&variables=\(encodedVars)",
@@ -670,8 +694,7 @@ enum GeminiQuotaReader {
             req.setValue("https://gemini.google.com", forHTTPHeaderField: "Origin")
             req.setValue("1", forHTTPHeaderField: "X-Same-Domain")
             req.setValue("*/*", forHTTPHeaderField: "Accept")
-            req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                         forHTTPHeaderField: "User-Agent")
+            req.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
 
             let (data, resp) = try synchronousHTTPRequest(req, timeout: 15)
             lastStatus = resp.statusCode
@@ -686,6 +709,114 @@ enum GeminiQuotaReader {
             }
         }
         throw GoogleQuotaError.network("Gemini 网页接口返回 HTTP \(lastStatus)（Google 可能更新了查询签名）")
+    }
+
+    static func readFromGeminiWeb(cookieHeader: String) throws -> Quota {
+        var tried: [String] = []
+        var candidates: [String] = []
+        if let cached = loadCachedSignature(), !cached.isEmpty {
+            candidates.append(cached)
+        }
+        if !candidates.contains(usageQuerySignature) {
+            candidates.append(usageQuerySignature)
+        }
+
+        var lastError: Error?
+        for sig in candidates {
+            tried.append(sig)
+            do {
+                let quota = try executeUsageGraphQL(signature: sig, cookieHeader: cookieHeader)
+                return quota
+            } catch let error as GoogleQuotaError {
+                lastError = error
+                if case .missingAuth = error { throw error }
+                if case .timeout = error { throw error }
+            } catch {
+                lastError = error
+            }
+        }
+
+        // Auto-discover the latest UsagePageQuery persisted signature from gemini.google.com/usage assets
+        if let liveSignature = discoverLiveUsageQuerySignature(), !tried.contains(liveSignature) {
+            do {
+                let quota = try executeUsageGraphQL(signature: liveSignature, cookieHeader: cookieHeader)
+                saveCachedSignature(liveSignature)
+                return quota
+            } catch {
+                lastError = error
+            }
+        }
+
+        throw lastError ?? GoogleQuotaError.network("Gemini 网页接口查询失败")
+    }
+
+    static func extractUsagePageQuerySignature(from jsText: String) -> String? {
+        let patterns = [
+            #"id\s*:\s*[`'"]([A-Za-z0-9+/=_-]{16,})[`'"].{0,200}?name\s*:\s*[`'"]UsagePageQuery[`'"]"#,
+            #"name\s*:\s*[`'"]UsagePageQuery[`'"].{0,200}?id\s*:\s*[`'"]([A-Za-z0-9+/=_-]{16,})[`'"]"#
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]),
+                  let match = regex.firstMatch(in: jsText, range: NSRange(jsText.startIndex..., in: jsText)),
+                  let range = Range(match.range(at: 1), in: jsText) else { continue }
+            return String(jsText[range])
+        }
+        return nil
+    }
+
+    private static func fetchText(urlString: String, timeout: TimeInterval = 8) -> String? {
+        guard let url = URL(string: urlString) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? synchronousHTTPRequest(req, timeout: timeout),
+              (200..<300).contains(resp.statusCode) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func firstRegexCapture(_ pattern: String, in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range(at: 1), in: text) else { return nil }
+        return String(text[range])
+    }
+
+    private static func allRegexCaptures(_ pattern: String, in text: String) -> [String] {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        var results: [String] = []
+        for match in matches {
+            if let range = Range(match.range(at: 1), in: text) {
+                let value = String(text[range])
+                if !results.contains(value) { results.append(value) }
+            }
+        }
+        return results
+    }
+
+    private static func discoverLiveUsageQuerySignature() -> String? {
+        guard let html = fetchText(urlString: usagePageURL, timeout: 10),
+              let islandsURL = firstRegexCapture(#"(https://www\.gstatic\.com/[^\s"'<>]*islands-[A-Za-z0-9_-]+\.js)"#, in: html),
+              let lastSlash = islandsURL.lastIndex(of: "/") else {
+            return nil
+        }
+        let assetsBase = String(islandsURL[...lastSlash])
+        guard let islandsJS = fetchText(urlString: islandsURL, timeout: 8),
+              let usageFile = firstRegexCapture(#"\./(usage-[A-Za-z0-9_-]+\.js)"#, in: islandsJS),
+              let usageJS = fetchText(urlString: assetsBase + usageFile, timeout: 8) else {
+            return nil
+        }
+        if let direct = extractUsagePageQuerySignature(from: usageJS) {
+            return direct
+        }
+        let sharedFiles = allRegexCaptures(#"\./(shared-[A-Za-z0-9_-]+\.js)"#, in: usageJS)
+        for file in sharedFiles.prefix(8) {
+            if let js = fetchText(urlString: assetsBase + file, timeout: 6),
+               let sig = extractUsagePageQuerySignature(from: js) {
+                return sig
+            }
+        }
+        return nil
     }
 
     /// Extracts all top-level JSON objects from plain JSON, XSSI-prefixed JSON, NDJSON,
@@ -738,27 +869,25 @@ enum GeminiQuotaReader {
         return objects
     }
 
-    /// Recursively locates the `getUsageInfo` dictionary (or any dict containing a `pools` array)
-    /// across nested Relay / GraphQL response chunks.
-    private static func findUsageInfoDict(in node: Any) -> [String: Any]? {
+    /// Recursively collects all `getUsageInfo` dictionaries (or dicts containing a `pools` array)
+    /// across nested Relay / GraphQL response chunks so incremental chunks can be merged.
+    private static func collectUsageInfoDicts(in node: Any, into results: inout [[String: Any]]) {
         if let dict = node as? [String: Any] {
             if let info = dict["getUsageInfo"] as? [String: Any],
                let pools = info["pools"] as? [[String: Any]], !pools.isEmpty {
-                return info
+                results.append(info)
+            } else if let pools = dict["pools"] as? [[String: Any]], !pools.isEmpty,
+                      pools.contains(where: { $0["percentageUsed"] != nil || $0["pctUsed"] != nil || $0["pct_used"] != nil || $0["gxu"] != nil }) {
+                results.append(dict)
             }
-            if let pools = dict["pools"] as? [[String: Any]], !pools.isEmpty,
-               pools.contains(where: { $0["percentageUsed"] != nil || $0["pctUsed"] != nil || $0["pct_used"] != nil || $0["gxu"] != nil }) {
-                return dict
-            }
-            for value in dict.values {
-                if let found = findUsageInfoDict(in: value) { return found }
+            for (key, value) in dict where key != "getUsageInfo" {
+                collectUsageInfoDicts(in: value, into: &results)
             }
         } else if let array = node as? [Any] {
             for item in array {
-                if let found = findUsageInfoDict(in: item) { return found }
+                collectUsageInfoDicts(in: item, into: &results)
             }
         }
-        return nil
     }
 
     static func parseGeminiWebUsageJSON(_ data: Data) throws -> Quota {
@@ -774,15 +903,13 @@ enum GeminiQuotaReader {
             throw GoogleQuotaError.parse("无法解析 Gemini 网页额度数据（返回内容非 JSON，请确认 Chrome 已登录）")
         }
 
-        var usageInfo: [String: Any]?
+        var usageInfos: [[String: Any]] = []
         for obj in objects {
-            if let found = findUsageInfoDict(in: obj) {
-                usageInfo = found
-                break
-            }
+            collectUsageInfoDicts(in: obj, into: &usageInfos)
         }
 
-        guard let usageInfo, let pools = usageInfo["pools"] as? [[String: Any]], !pools.isEmpty else {
+        let pools = usageInfos.flatMap { ($0["pools"] as? [[String: Any]]) ?? [] }
+        guard !pools.isEmpty else {
             for obj in objects {
                 if let errors = obj["errors"] as? [[String: Any]],
                    let msg = errors.first?["message"] as? String, !msg.isEmpty {
@@ -805,19 +932,30 @@ enum GeminiQuotaReader {
                 ?? ""
             let gxu = pool["gxu"] as? [String: Any]
             let rawUsed = pool["percentageUsed"] ?? pool["pctUsed"] ?? pool["pct_used"] ?? gxu?["percentageUsed"]
-            guard let usedFraction = normalizedRemainingFraction(rawUsed) else { continue }
-            let usedPercent = max(0, min(100, (usedFraction * 10000.0).rounded() / 100.0))
             let reset = parseISO8601Timestamp(
                 gxu?["windowRefreshesAt"] ?? gxu?["window_refreshes_at"]
                 ?? pool["windowRefreshesAt"] ?? pool["window_refreshes_at"] ?? pool["resetTime"]
             )
             let upper = poolType.uppercased()
-            if upper.contains("FIVE_HOURLY") || upper.contains("5H") {
-                fiveHour = Window(usedPercent: usedPercent, windowDurationMins: 300, resetsAt: reset)
-            } else if upper.contains("WEEKLY") || upper.contains("7D") {
-                weekly = Window(usedPercent: usedPercent, windowDurationMins: 10080, resetsAt: reset)
+            let usedFraction: Double
+            if let parsed = normalizedRemainingFraction(rawUsed) {
+                usedFraction = parsed
+            } else if reset != nil && (upper.contains("GXU") || upper.contains("FIVE_HOURLY") || upper.contains("WEEKLY")) {
+                // proto3 JSON may omit 0-valued percentageUsed when windowRefreshesAt is present
+                usedFraction = 0.0
             } else {
-                otherWindows.append(Window(usedPercent: usedPercent, windowDurationMins: inferWindowMinutes(from: poolType), resetsAt: reset))
+                continue
+            }
+            let usedPercent = max(0, min(100, (usedFraction * 10000.0).rounded() / 100.0))
+            let window = Window(usedPercent: usedPercent, windowDurationMins: inferWindowMinutes(from: poolType), resetsAt: reset)
+            if upper.contains("FIVE_HOURLY") || upper.contains("5H") {
+                let candidate = Window(usedPercent: usedPercent, windowDurationMins: 300, resetsAt: reset)
+                if fiveHour == nil || candidate.resetsAt != nil { fiveHour = candidate }
+            } else if upper.contains("WEEKLY") || upper.contains("7D") {
+                let candidate = Window(usedPercent: usedPercent, windowDurationMins: 10080, resetsAt: reset)
+                if weekly == nil || candidate.resetsAt != nil { weekly = candidate }
+            } else {
+                otherWindows.append(window)
             }
         }
 
@@ -827,10 +965,11 @@ enum GeminiQuotaReader {
             throw GoogleQuotaError.parse("Gemini 账号暂无可展示的额度窗口")
         }
 
-        let tierRaw = (usageInfo["subscriptionTier"] as? String)
-            ?? (usageInfo["userTier"] as? String)
-            ?? ((usageInfo["plan"] as? [String: Any])?["name"] as? String)
-            ?? "AI Pro"
+        let tierRaw = usageInfos.lazy.compactMap { info -> String? in
+            (info["subscriptionTier"] as? String)
+                ?? (info["userTier"] as? String)
+                ?? ((info["plan"] as? [String: Any])?["name"] as? String)
+        }.first(where: { !$0.isEmpty }) ?? "AI Pro"
         let planLabel = formatGooglePlanLabel(tierRaw)
         let bucket = Bucket(limitName: "Gemini", primary: primary, secondary: secondary, planType: planLabel)
         return Quota(rateLimits: nil, rateLimitsByLimitId: ["gemini": bucket])
@@ -1342,6 +1481,19 @@ enum GoogleAIQuotaSelfTest {
         """
         let multipartQuota = try GeminiQuotaReader.parseGeminiWebUsageJSON(Data(multipartRelay.utf8))
         precondition(multipartQuota.statusBarTitle == "5h: 70%\n1w: 91%")
+
+        // 8b. Gemini UsagePageQuery signature extraction from Relay bundle
+        let sampleRelayJS = #"i={kind:`PreloadableConcreteRequest`,params:{id:`2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg=`,metadata:{},name:`UsagePageQuery`,operationKind:`query`,text:null}}"#
+        precondition(GeminiQuotaReader.extractUsagePageQuerySignature(from: sampleRelayJS) == "2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg=")
+
+        // 8c. Gemini Web multi-chunk Relay response where first chunk only contains overage credits
+        let multiChunkRelay = """
+        {"data":{"viewer":{"rpcs":{"getUsageInfo":{"useOverageAiCredits":false,"pools":[{"poolType":"OVERAGE_CREDITS","remainingCredits":1000}]}}}},"hasNext":true}
+        {"incremental":[{"data":{"getUsageInfo":{"subscriptionTier":"TIER1","pools":[{"poolType":"GXU_FIVE_HOURLY","gxu":{"windowRefreshesAt":"2026-12-13T15:51:00Z"}},{"poolType":"GXU_WEEKLY","percentageUsed":0.15,"gxu":{"windowRefreshesAt":"2026-12-15T10:51:00Z"}}]}}}],"hasNext":false}
+        """
+        let multiChunkQuota = try GeminiQuotaReader.parseGeminiWebUsageJSON(Data(multiChunkRelay.utf8))
+        precondition(multiChunkQuota.statusBarTitle == "5h: 100%\n1w: 85%")
+        precondition(multiChunkQuota.buckets[0].1.planType == "TIER1")
 
         // 9. Antigravity local SQLite + Protobuf token usage & USD pricing
         try AntigravityTokenUsageReader.selfTest()

@@ -108,7 +108,12 @@ enum UsageDashboard {
                     ]
                     if let reset = w.resetsAt {
                         dict["resetsAt"] = reset
-                        dict["resetText"] = dateFmt.string(from: Date(timeIntervalSince1970: reset))
+                        let formatted = dateFmt.string(from: Date(timeIntervalSince1970: reset))
+                        if let suffix = resetCountdownSuffix(for: reset) {
+                            dict["resetText"] = "\(formatted) 重置 · \(suffix)"
+                        } else {
+                            dict["resetText"] = "\(formatted) 重置"
+                        }
                     }
                     return dict
                 }
@@ -673,7 +678,7 @@ enum UsageDashboard {
                   <div class="q-track">
                     <div class="q-fill" style="width:${w.remaining}%;background:linear-gradient(90deg,${quotaColor(Math.min(100, w.remaining + 18))},${quotaColor(w.remaining)})"></div>
                   </div>
-                  <div class="q-reset">${w.resetText ? esc(w.resetText) + ' 重置' : '重置时间暂不可用'}</div>
+                  <div class="q-reset">${w.resetText ? esc(w.resetText) : '重置时间暂不可用'}</div>
                 </div>`).join('')}
             </div>`).join('');
         }

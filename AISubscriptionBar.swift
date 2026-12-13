@@ -947,6 +947,32 @@ func quotaHeading(_ name: String, plan: String?) -> NSView {
     return view
 }
 
+func resetCountdownSuffix(for timestamp: Double, now: Date = Date()) -> String? {
+    let remaining = timestamp - now.timeIntervalSince1970
+    guard remaining > 0 else { return nil }
+    if remaining >= 86_400 {
+        let days = max(1, Int((remaining / 86_400).rounded()))
+        return "\(days)天后"
+    }
+    if remaining >= 3_600 {
+        let hours = max(1, Int(remaining / 3_600))
+        return "\(hours)小时后"
+    }
+    let minutes = max(1, Int(ceil(remaining / 60)))
+    return "\(minutes)分钟后"
+}
+
+func formatResetText(_ timestamp: Double?, now: Date = Date()) -> String {
+    guard let timestamp else { return "重置时间暂不可用" }
+    let formatter = DateFormatter()
+    formatter.dateFormat = "M月d日 HH:mm"
+    let base = "\(formatter.string(from: Date(timeIntervalSince1970: timestamp))) 重置"
+    if let suffix = resetCountdownSuffix(for: timestamp, now: now) {
+        return "\(base) · \(suffix)"
+    }
+    return base
+}
+
 func quotaRow(_ window: Window, stale: Bool) -> NSView {
     let view = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 90))
     let card = CardSurface(frame: NSRect(x: 12, y: 4, width: 296, height: 82), cornerRadius: 14)
@@ -962,12 +988,7 @@ func quotaRow(_ window: Window, stale: Bool) -> NSView {
     let remaining = centeredLabel(stale ? "上次结果" : "剩余额度", frame: NSRect(x: 36, y: 41, width: 160, height: 14), size: 10.5, color: .secondaryLabelColor)
     let bar = GlassProgressBar(frame: NSRect(x: 26, y: 27, width: 268, height: 8), progress: Double(window.remaining), stale: stale)
     bar.setAccessibilityLabel("\(window.label)额度剩余百分比")
-    let reset: String
-    if let timestamp = window.resetsAt {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "M月d日 HH:mm"
-        reset = "\(formatter.string(from: Date(timeIntervalSince1970: timestamp))) 重置"
-    } else { reset = "重置时间暂不可用" }
+    let reset = formatResetText(window.resetsAt)
     let subtitle = centeredLabel(reset, frame: NSRect(x: 26, y: 9, width: 268, height: 14), size: 10.5, color: .secondaryLabelColor)
     [title, value, dot, remaining, bar, subtitle].forEach { view.addSubview($0) }
     return view
@@ -3428,6 +3449,12 @@ if CommandLine.arguments.contains("--self-test") {
     WorkBuddyAccountPool.selfTest()
     WorkBuddyProxy.selfTest()
     try ProxyDebugLog.selfTest()
+    let testNow = Date(timeIntervalSince1970: 1_797_131_760)
+    precondition(resetCountdownSuffix(for: testNow.timeIntervalSince1970 + 171_300, now: testNow) == "2天后")
+    precondition(resetCountdownSuffix(for: testNow.timeIntervalSince1970 + 15_000, now: testNow) == "4小时后")
+    precondition(resetCountdownSuffix(for: testNow.timeIntervalSince1970 + 1_800, now: testNow) == "30分钟后")
+    precondition(resetCountdownSuffix(for: testNow.timeIntervalSince1970 - 60, now: testNow) == nil)
+    precondition(formatResetText(testNow.timeIntervalSince1970 + 171_300, now: testNow).hasSuffix("重置 · 2天后"))
     try GoogleAIQuotaSelfTest.run()
     print("PASS: 配额解析、Google AI Pro（Gemini / Antigravity / Colab）、本地 Token 统计、账号限流识别、WorkBuddy Chat 转发与 T3 Code 导入")
 } else if CommandLine.arguments.contains("--check-antigravity-usage") {
