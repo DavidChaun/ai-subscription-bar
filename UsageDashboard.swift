@@ -91,6 +91,99 @@ enum UsageDashboard {
         NSDecimalNumber(decimal: value).doubleValue
     }
 
+    private static func pricingCatalog(for providerID: String, usedModels: Set<String>, at now: Date) -> [[String: Any]] {
+        var entries: [[String: Any]] = []
+        if providerID == "codex" {
+            let rates = CodexTokenPricing.currentRates
+            for (model, rate) in rates {
+                let input = decimalDouble(rate.input)
+                let cached = decimalDouble(rate.cached)
+                let cacheWrite = decimalDouble(rate.input * 5 / 4)
+                let output = decimalDouble(rate.output)
+                entries.append([
+                    "model": model,
+                    "input": input,
+                    "cached": cached,
+                    "cacheWrite": cacheWrite,
+                    "output": output,
+                    "used": usedModels.contains(model)
+                ])
+            }
+        } else {
+            var seen = Set<String>()
+            for model in AntigravityPricing.rates.keys {
+                guard let rate = AntigravityPricing.rate(for: model, at: now) else { continue }
+                seen.insert(model)
+                var item: [String: Any] = [
+                    "model": model,
+                    "input": decimalDouble(rate.input),
+                    "cached": decimalDouble(rate.cached),
+                    "cacheWrite": decimalDouble(rate.cacheWrite),
+                    "output": decimalDouble(rate.output),
+                    "used": usedModels.contains(model)
+                ]
+                if let threshold = rate.longPromptThreshold,
+                   let lIn = rate.longInput, let lOut = rate.longOutput {
+                    item["longThreshold"] = threshold
+                    item["longInput"] = decimalDouble(lIn)
+                    item["longCached"] = decimalDouble(rate.longCached ?? rate.cached)
+                    item["longOutput"] = decimalDouble(lOut)
+                }
+                entries.append(item)
+            }
+            let gptRates = CodexTokenPricing.currentRates
+            for model in usedModels where model.hasPrefix("gpt-") && !seen.contains(model) {
+                if let rate = gptRates[model] {
+                    entries.append([
+                        "model": model,
+                        "input": decimalDouble(rate.input),
+                        "cached": decimalDouble(rate.cached),
+                        "cacheWrite": decimalDouble(rate.input * 5 / 4),
+                        "output": decimalDouble(rate.output),
+                        "used": true
+                    ])
+                }
+            }
+        }
+        entries.sort { a, b in
+            let aUsed = (a["used"] as? Bool) ?? false
+            let bUsed = (b["used"] as? Bool) ?? false
+            if aUsed != bUsed { return aUsed && !bUsed }
+            return ((a["model"] as? String) ?? "") < ((b["model"] as? String) ?? "")
+        }
+        return entries
+    }
+
+    private static func unitRateDict(for providerID: String, model: String, tier: CodexTokenTier, at now: Date) -> [String: Any]? {
+        if providerID == "codex" {
+            guard let rate = CodexTokenPricing.currentRates[model] else { return nil }
+            let mult: Decimal = tier == .fast ? 2 : 1
+            return [
+                "input": decimalDouble(rate.input * mult),
+                "cached": decimalDouble(rate.cached * mult),
+                "cacheWrite": decimalDouble(rate.input * 5 / 4 * mult),
+                "output": decimalDouble(rate.output * mult)
+            ]
+        }
+        if let rate = AntigravityPricing.rate(for: model, at: now) {
+            return [
+                "input": decimalDouble(rate.input),
+                "cached": decimalDouble(rate.cached),
+                "cacheWrite": decimalDouble(rate.cacheWrite),
+                "output": decimalDouble(rate.output)
+            ]
+        }
+        if model.hasPrefix("gpt-"), let rate = CodexTokenPricing.currentRates[model] {
+            return [
+                "input": decimalDouble(rate.input),
+                "cached": decimalDouble(rate.cached),
+                "cacheWrite": decimalDouble(rate.input * 5 / 4),
+                "output": decimalDouble(rate.output)
+            ]
+        }
+        return nil
+    }
+
     private static func serializeProvider(_ input: ProviderInput) -> [String: Any] {
         let iso = ISO8601DateFormatter()
         let dateFmt = DateFormatter()
@@ -126,7 +219,9 @@ enum UsageDashboard {
             }
         }
 
+        let now = Date()
         var periodsPayload: [[String: Any]] = []
+        var usedModels = Set<String>()
         var timeZone = TimeZone.current.identifier
         var updatedText = ""
         var deviceScope = input.cloudEnabled ? "全部设备（去重合并）" : "本机"
@@ -179,6 +274,7 @@ enum UsageDashboard {
                     totalRequests += perf.requests
 
                     let label = input.id == "codex" ? group.title : group.model
+                    usedModels.insert(group.model)
                     var m: [String: Any] = [
                         "name": label,
                         "model": group.model,
@@ -201,6 +297,9 @@ enum UsageDashboard {
                         "requests": perf.requests
                     ]
                     if let avg = perf.average { m["tokPerSec"] = avg }
+                    if let rate = unitRateDict(for: input.id, model: group.model, tier: group.tier, at: now) {
+                        m["rate"] = rate
+                    }
                     modelsPayload.append(m)
                 }
 
@@ -259,6 +358,7 @@ enum UsageDashboard {
             "name": input.name,
             "buckets": bucketsPayload,
             "periods": periodsPayload,
+            "pricingCatalog": pricingCatalog(for: input.id, usedModels: usedModels, at: now),
             "timeZone": timeZone,
             "updatedText": updatedText,
             "deviceScope": deviceScope,
@@ -443,8 +543,61 @@ enum UsageDashboard {
           padding: 8px 11px; border-radius: 10px; font-size: 12px; line-height: 1.5;
           box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25); transition: opacity 0.12s;
         }
+        .conv-card { margin-bottom: 16px; }
+        .conv-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+        .select-box, .search-box {
+          appearance: none; -webkit-appearance: none;
+          background: var(--pill-bg); color: var(--text);
+          border: 1px solid var(--card-border); border-radius: 10px;
+          padding: 6px 12px; font-size: 12.5px; font-weight: 600;
+          font-family: inherit; outline: none;
+        }
+        .select-box { padding-right: 28px; cursor: pointer;
+          background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+          background-position: calc(100% - 14px) 50%, calc(100% - 9px) 50%;
+          background-size: 5px 5px, 5px 5px; background-repeat: no-repeat;
+        }
+        .search-box { font-weight: 400; width: 170px; }
+        .search-box::placeholder { color: var(--muted); }
+        .conv-grid {
+          display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+          gap: 12px; margin-bottom: 14px;
+        }
+        .conv-tile {
+          background: var(--subtle); border: 1px solid var(--card-border);
+          border-radius: 14px; padding: 13px 15px;
+        }
+        .conv-tile.primary {
+          background: var(--accent-bg); border-color: rgba(56, 189, 248, 0.30);
+        }
+        .conv-tile .t-label { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+        .conv-tile .t-val {
+          font-size: 22px; font-weight: 700; margin-top: 5px;
+          font-variant-numeric: tabular-nums; letter-spacing: -0.02em;
+        }
+        .conv-tile .t-sub { font-size: 11.5px; color: var(--muted); margin-top: 5px; line-height: 1.45; }
+        .price-bar {
+          display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+          gap: 10px; margin: 4px 0 10px;
+        }
+        .price-scroll { max-height: 340px; overflow: auto; border-top: 1px solid var(--card-border); }
+        .price-scroll thead th {
+          position: sticky; top: 0; background: var(--card); z-index: 2;
+          backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+        }
+        tr.price-row { cursor: pointer; transition: background 0.14s ease; }
+        tr.price-row:hover { background: var(--subtle); }
+        tr.price-row.selected { background: var(--accent-bg); }
+        .pill-sm {
+          display: inline-block; font-size: 10.5px; font-weight: 600;
+          padding: 1px 7px; border-radius: 999px; margin-left: 6px; vertical-align: middle;
+          background: var(--subtle); color: var(--muted);
+        }
+        .pill-sm.target { background: var(--accent); color: #fff; }
+        .pill-sm.used { background: rgba(34, 197, 94, 0.16); color: var(--green); }
+        .rate-sub { font-size: 11px; color: var(--muted); display: block; margin-top: 2px; font-weight: 400; }
         @media (max-width: 900px) {
-          .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+          .kpi-grid, .conv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
           .charts-grid { grid-template-columns: 1fr; }
         }
         </style>
@@ -511,10 +664,38 @@ enum UsageDashboard {
             </div>
           </div>
 
+          <div class="card conv-card" id="converterCard">
+            <div class="card-head">
+              <div>
+                <h2>模型价格与 Token 等效折算</h2>
+                <span class="hint" id="convFormulaHint">按当前区间总费用与实际输入/缓存/输出比例，将全部模型用量折算为指定模型的等效 Token</span>
+              </div>
+              <div class="conv-controls">
+                <select class="select-box" id="targetModelSelect" aria-label="选择折算目标模型"></select>
+                <div class="seg" id="codexTierToggle" style="display:none">
+                  <button data-fast="0" class="active">标准 1x</button>
+                  <button data-fast="1">Fast 2x</button>
+                </div>
+              </div>
+            </div>
+            <div class="conv-grid" id="convSummary"></div>
+            <div class="price-bar">
+              <span class="hint" id="priceCatalogHint">点击任意模型行可切换为折算目标 · 单价单位 USD / 1M tokens</span>
+              <div class="conv-controls">
+                <div class="seg" id="priceFilterTabs">
+                  <button data-filter="all" class="active">全部模型</button>
+                  <button data-filter="used">本周期已用</button>
+                </div>
+                <input class="search-box" id="priceSearchInput" type="search" placeholder="筛选模型名称…" />
+              </div>
+            </div>
+            <div class="table-wrap price-scroll" id="priceTable"></div>
+          </div>
+
           <div class="card">
             <div class="card-head">
               <h2>模型完整明细</h2>
-              <span class="hint">点击表头可排序</span>
+              <span class="hint" id="tableHint">点击表头可排序</span>
             </div>
             <div class="table-wrap" id="modelTable"></div>
           </div>
@@ -529,7 +710,13 @@ enum UsageDashboard {
           periodName: null,
           trendMetric: 'usd',
           sortKey: 'usd',
-          sortDir: -1
+          sortDir: -1,
+          targetModelByProvider: {},
+          codexFastTarget: false,
+          priceFilter: 'all',
+          priceSearch: '',
+          priceSortKey: 'used',
+          priceSortDir: -1
         };
         let lastGeneratedAt = state.payload && state.payload.generatedAt || '';
 
@@ -545,6 +732,14 @@ enum UsageDashboard {
           const n = Number(v || 0);
           if (n > 0 && n < 0.005) return '<$0.01';
           return '$' + n.toFixed(2);
+        };
+        const fmtRate = v => {
+          const n = Number(v);
+          if (!Number.isFinite(n)) return '—';
+          if (n === 0) return '$0';
+          if (n < 0.01) return '$' + n.toFixed(4).replace(/0+$/, '').replace(/\\.$/, '');
+          if (n < 1) return '$' + n.toFixed(3).replace(/0+$/, '').replace(/\\.$/, '');
+          return '$' + n.toFixed(2).replace(/\\.00$/, '').replace(/(\\.\\d)0$/, '$1');
         };
         const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
@@ -625,7 +820,8 @@ enum UsageDashboard {
           renderTrend(period);
           renderTokenStack(period);
           renderSpeed(period);
-          renderTable(period);
+          renderConverter(provider, period);
+          renderTable(provider, period);
         }
 
         function renderKPIs(period) {
@@ -832,9 +1028,263 @@ enum UsageDashboard {
             </div>`).join('') + '</div>';
         }
 
-        function renderTable(period) {
+        function currentTargetEntry(provider, period) {
+          const catalog = (provider && provider.pricingCatalog) || [];
+          if (!catalog.length) return null;
+          const saved = state.targetModelByProvider[provider.id];
+          if (saved) {
+            const found = catalog.find(c => c.model === saved);
+            if (found) return found;
+          }
+          const periodModels = (period && period.models) || [];
+          for (const m of periodModels) {
+            const match = catalog.find(c => c.model === m.model);
+            if (match) {
+              state.targetModelByProvider[provider.id] = match.model;
+              return match;
+            }
+          }
+          state.targetModelByProvider[provider.id] = catalog[0].model;
+          return catalog[0];
+        }
+
+        function targetMultiplier(provider) {
+          return (provider && provider.id === 'codex' && state.codexFastTarget) ? 2 : 1;
+        }
+
+        function findWeeklyQuotaForModel(provider, modelName) {
+          const buckets = (provider && provider.buckets) || [];
+          if (!buckets.length) return null;
+          const lower = (modelName || '').toLowerCase();
+          let ordered = buckets;
+          if (provider.id === 'antigravity') {
+            const wantsClaude = lower.includes('claude') || lower.includes('gpt');
+            const wantsGemini = lower.includes('gemini');
+            ordered = buckets.slice().sort((a, b) => {
+              const an = (a.name || '').toLowerCase(), bn = (b.name || '').toLowerCase();
+              const aHit = wantsClaude ? (an.includes('claude') || an.includes('gpt')) : (wantsGemini ? an.includes('gemini') : false);
+              const bHit = wantsClaude ? (bn.includes('claude') || bn.includes('gpt')) : (wantsGemini ? bn.includes('gemini') : false);
+              return (bHit ? 1 : 0) - (aHit ? 1 : 0);
+            });
+          }
+          for (const b of ordered) {
+            const w = (b.windows || []).find(x => x.shortLabel === '1w' || (x.label || '').includes('7天') || (x.label || '').includes('周'));
+            if (w) return { bucketName: b.name, window: w };
+          }
+          return null;
+        }
+
+        function computeConversion(provider, period, rate, mult) {
+          if (!period || !rate) return null;
+          const rIn = rate.input * mult;
+          const rCache = rate.cached * mult;
+          const rWrite = (rate.cacheWrite ?? rate.input) * mult;
+          const rOut = rate.output * mult;
+          const totalUSD = Number(period.totalUSD || 0);
+          const u = Number(period.uncachedTokens || 0);
+          const k = Number(period.cachedTokens || 0);
+          const w = Number(period.cacheWriteTokens || 0);
+          const o = Number(period.outputTokens || 0);
+          const sumTokens = u + k + w + o;
+          const pU = sumTokens > 0 ? u / sumTokens : 0.2;
+          const pK = sumTokens > 0 ? k / sumTokens : 0.7;
+          const pW = sumTokens > 0 ? w / sumTokens : 0;
+          const pO = sumTokens > 0 ? o / sumTokens : 0.1;
+          const blendedPer1M = pU * rIn + pK * rCache + pW * rWrite + pO * rOut;
+          const eqTotal = blendedPer1M > 0 ? (totalUSD / blendedPer1M) * 1e6 : 0;
+          const eqUncached = eqTotal * pU;
+          const eqCached = eqTotal * pK;
+          const eqCacheWrite = eqTotal * pW;
+          const eqInput = eqUncached + eqCached + eqCacheWrite;
+          const eqOutput = eqTotal * pO;
+          const ratio = sumTokens > 0 ? eqTotal / sumTokens : 0;
+          const pureInput = rIn > 0 ? (totalUSD / rIn) * 1e6 : 0;
+          const pureCached = rCache > 0 ? (totalUSD / rCache) * 1e6 : 0;
+          const pureOutput = rOut > 0 ? (totalUSD / rOut) * 1e6 : 0;
+
+          let fullCycle = null;
+          if (period.name === '当前周额度' && eqTotal > 0) {
+            const q = findWeeklyQuotaForModel(provider, rate.model);
+            if (q && q.window) {
+              const usedPct = (typeof q.window.usedPercent === 'number' && q.window.usedPercent > 0)
+                ? q.window.usedPercent
+                : (100 - Number(q.window.remaining || 0));
+              if (usedPct >= 1) {
+                fullCycle = {
+                  bucketName: q.bucketName,
+                  usedPct: usedPct,
+                  tokens: eqTotal / (usedPct / 100),
+                  usd: totalUSD / (usedPct / 100)
+                };
+              }
+            }
+          }
+          return {
+            rIn, rCache, rWrite, rOut, blendedPer1M,
+            eqTotal, eqInput, eqUncached, eqCached, eqCacheWrite, eqOutput,
+            ratio, pureInput, pureCached, pureOutput, sumTokens, totalUSD, fullCycle
+          };
+        }
+
+        function renderConverter(provider, period) {
+          const catalog = (provider && provider.pricingCatalog) || [];
+          const card = document.getElementById('converterCard');
+          if (!catalog.length) {
+            card.style.display = 'none';
+            return;
+          }
+          card.style.display = '';
+
+          const mult = targetMultiplier(provider);
+          const tierToggle = document.getElementById('codexTierToggle');
+          if (provider.id === 'codex') {
+            tierToggle.style.display = '';
+            tierToggle.querySelectorAll('button').forEach(b => {
+              b.classList.toggle('active', (b.dataset.fast === '1') === state.codexFastTarget);
+            });
+          } else {
+            tierToggle.style.display = 'none';
+          }
+
+          const target = currentTargetEntry(provider, period);
+          const periodUsedSet = new Set(((period && period.models) || []).map(m => m.model));
+          const sel = document.getElementById('targetModelSelect');
+          const usedEntries = catalog.filter(c => periodUsedSet.has(c.model));
+          const otherEntries = catalog.filter(c => !periodUsedSet.has(c.model));
+          const optHtml = list => list.map(c =>
+            `<option value="${esc(c.model)}"${target && c.model === target.model ? ' selected' : ''}>${esc(c.model)}（${fmtRate(c.input * mult)} / ${fmtRate(c.output * mult)}）</option>`
+          ).join('');
+          sel.innerHTML =
+            (usedEntries.length ? `<optgroup label="本周期已用模型">${optHtml(usedEntries)}</optgroup>` : '') +
+            (otherEntries.length ? `<optgroup label="全部已收录模型">${optHtml(otherEntries)}</optgroup>` : '');
+
+          const summaryEl = document.getElementById('convSummary');
+          const conv = (period && target) ? computeConversion(provider, period, target, mult) : null;
+          const targetLabel = target ? (target.model + (mult === 2 ? ' (Fast 2x)' : '')) : '—';
+          if (!period || !conv) {
+            summaryEl.innerHTML = '<div class="empty" style="grid-column:1/-1;padding:16px">当前区间暂无可折算的用量数据</div>';
+          } else {
+            const ratioText = conv.sumTokens > 0 ? ` · 为实际总量的 ${conv.ratio.toFixed(2)}x` : '';
+            const fullTile = conv.fullCycle ? `
+              <div class="conv-tile">
+                <div class="t-label">按周额度推算整周 100% 可用</div>
+                <div class="t-val">${fmtCompact(conv.fullCycle.tokens)}</div>
+                <div class="t-sub">${esc(conv.fullCycle.bucketName)} 已用 ${conv.fullCycle.usedPct.toFixed(1)}% · 约合 ${fmtUSD(conv.fullCycle.usd)}</div>
+              </div>` : `
+              <div class="conv-tile">
+                <div class="t-label">目标模型参考单价（$/1M）</div>
+                <div class="t-val">${fmtRate(conv.rIn)} / ${fmtRate(conv.rOut)}</div>
+                <div class="t-sub">输入 ${fmtRate(conv.rIn)} · 缓存 ${fmtRate(conv.rCache)} · 写入 ${fmtRate(conv.rWrite)} · 输出 ${fmtRate(conv.rOut)}</div>
+              </div>`;
+            summaryEl.innerHTML = `
+              <div class="conv-tile primary">
+                <div class="t-label">折算为 ${esc(targetLabel)} 等效总 Token</div>
+                <div class="t-val">${fmtCompact(conv.eqTotal)}</div>
+                <div class="t-sub">${fmtInt(conv.eqTotal)} tokens${ratioText}<br>综合单价 ${fmtRate(conv.blendedPer1M)}/1M（按本周期 ${fmtUSD(conv.totalUSD)}）</div>
+              </div>
+              <div class="conv-tile">
+                <div class="t-label">按当前比例拆解（输入 / 输出）</div>
+                <div class="t-val">${fmtCompact(conv.eqInput)} / ${fmtCompact(conv.eqOutput)}</div>
+                <div class="t-sub">未缓存 ${fmtCompact(conv.eqUncached)} · 缓存命中 ${fmtCompact(conv.eqCached)}${conv.eqCacheWrite > 0 ? ` · 缓存写入 ${fmtCompact(conv.eqCacheWrite)}` : ''}</div>
+              </div>
+              <div class="conv-tile">
+                <div class="t-label">纯单项折算上限（${esc(period.name)}）</div>
+                <div class="t-val">${fmtCompact(conv.pureOutput)} <span style="font-size:12px;font-weight:500;color:var(--muted)">纯输出</span></div>
+                <div class="t-sub">纯未缓存输入 ${fmtCompact(conv.pureInput)} · 纯缓存命中 ${fmtCompact(conv.pureCached)}</div>
+              </div>
+              ${fullTile}`;
+          }
+
+          // Price catalog table with per-model equivalent tokens
+          const q = (state.priceSearch || '').trim().toLowerCase();
+          let rows = catalog.map(c => {
+            const cConv = period ? computeConversion(provider, period, c, mult) : null;
+            return {
+              ...c,
+              usedInPeriod: periodUsedSet.has(c.model),
+              effInput: c.input * mult,
+              effCached: c.cached * mult,
+              effCacheWrite: (c.cacheWrite ?? c.input) * mult,
+              effOutput: c.output * mult,
+              blendedPer1M: cConv ? cConv.blendedPer1M : 0,
+              eqTotal: cConv ? cConv.eqTotal : 0
+            };
+          });
+          if (state.priceFilter === 'used') rows = rows.filter(r => r.usedInPeriod);
+          if (q) rows = rows.filter(r => r.model.toLowerCase().includes(q));
+
+          rows.sort((a, b) => {
+            if (state.priceSortKey === 'used') {
+              if (a.usedInPeriod !== b.usedInPeriod) return (b.usedInPeriod ? 1 : 0) - (a.usedInPeriod ? 1 : 0);
+              return a.model.localeCompare(b.model);
+            }
+            const av = a[state.priceSortKey] ?? -1, bv = b[state.priceSortKey] ?? -1;
+            if (typeof av === 'string') return av.localeCompare(bv) * state.priceSortDir;
+            return (av - bv) * state.priceSortDir;
+          });
+
+          const priceEl = document.getElementById('priceTable');
+          if (!rows.length) {
+            priceEl.innerHTML = '<div class="empty" style="padding:20px">没有匹配的模型价格记录</div>';
+            return;
+          }
+          const pCols = [
+            ['model', '模型'],
+            ['effInput', '输入 ($/1M)'],
+            ['effCached', '缓存命中 ($/1M)'],
+            ['effCacheWrite', '缓存写入 ($/1M)'],
+            ['effOutput', '输出 ($/1M)'],
+            ['blendedPer1M', '当前结构综合价'],
+            ['eqTotal', '本周期可折算 Token']
+          ];
+          priceEl.innerHTML = `
+            <table>
+              <thead><tr>${pCols.map(([k, label]) =>
+                `<th data-psort="${k}">${label}${state.priceSortKey === k ? (state.priceSortDir < 0 ? ' ↓' : ' ↑') : ''}</th>`
+              ).join('')}</tr></thead>
+              <tbody>${rows.map(r => {
+                const isSel = target && r.model === target.model;
+                const longNote = r.longThreshold ? `<span class="rate-sub">&gt;${Math.round(r.longThreshold / 1000)}K 长上下文：入 ${fmtRate(r.longInput)} / 出 ${fmtRate(r.longOutput)}</span>` : '';
+                return `<tr class="price-row${isSel ? ' selected' : ''}" data-pick-model="${esc(r.model)}">
+                  <td><b>${esc(r.model)}</b>${isSel ? '<span class="pill-sm target">当前目标</span>' : (r.usedInPeriod ? '<span class="pill-sm used">本周期已用</span>' : '')}${longNote}</td>
+                  <td>${fmtRate(r.effInput)}</td>
+                  <td>${fmtRate(r.effCached)}</td>
+                  <td>${fmtRate(r.effCacheWrite)}</td>
+                  <td>${fmtRate(r.effOutput)}</td>
+                  <td>${r.blendedPer1M > 0 ? fmtRate(r.blendedPer1M) + '/1M' : '—'}</td>
+                  <td><b>${r.eqTotal > 0 ? fmtCompact(r.eqTotal) : '—'}</b>${r.eqTotal > 0 ? `<span class="rate-sub">${fmtInt(r.eqTotal)}</span>` : ''}</td>
+                </tr>`;
+              }).join('')}</tbody>
+            </table>`;
+
+          priceEl.querySelectorAll('th[data-psort]').forEach(th => th.onclick = () => {
+            const k = th.dataset.psort;
+            if (state.priceSortKey === k) state.priceSortDir *= -1;
+            else { state.priceSortKey = k; state.priceSortDir = k === 'model' ? 1 : -1; }
+            renderConverter(provider, period);
+          });
+          priceEl.querySelectorAll('tr[data-pick-model]').forEach(tr => tr.onclick = () => {
+            state.targetModelByProvider[provider.id] = tr.dataset.pickModel;
+            renderConverter(provider, period);
+            renderTable(provider, period);
+          });
+        }
+
+        function renderTable(provider, period) {
           const el = document.getElementById('modelTable');
-          const models = (period && period.models || []).slice();
+          const target = currentTargetEntry(provider, period);
+          const mult = targetMultiplier(provider);
+          const conv = (period && target) ? computeConversion(provider, period, target, mult) : null;
+          const blended = conv ? conv.blendedPer1M : 0;
+          const targetShort = target ? (target.model + (mult === 2 ? ' Fast' : '')) : '';
+          document.getElementById('tableHint').textContent = target
+            ? `点击表头可排序 · 折算列按 ${targetShort} 当前综合单价（${fmtRate(blended)}/1M）换算`
+            : '点击表头可排序';
+
+          const models = (period && period.models || []).map(m => ({
+            ...m,
+            convertedTokens: (blended > 0 && m.usd > 0) ? (m.usd / blended) * 1e6 : 0
+          }));
           if (!models.length) {
             el.innerHTML = '<div class="empty">当前区间暂无模型调用记录</div>';
             return;
@@ -845,19 +1295,24 @@ enum UsageDashboard {
             return (av - bv) * state.sortDir;
           });
           const cols = [
-            ['name', '模型'], ['usd', '估算费用'], ['totalTokens', '总 Token'],
-            ['input', '输入'], ['cached', '缓存命中'], ['output', '输出'],
+            ['name', '模型'], ['usd', '估算费用'], ['convertedTokens', target ? `折算为 ${targetShort}` : '折算 Token'],
+            ['totalTokens', '总 Token'], ['input', '输入'], ['cached', '缓存命中'], ['output', '输出'],
             ['reasoning', '其中推理'], ['tokPerSec', 'tok/s avg'], ['requests', '请求数']
           ];
           el.innerHTML = `
             <table>
               <thead><tr>${cols.map(([k, label]) =>
-                `<th data-sort="${k}">${label}${state.sortKey === k ? (state.sortDir < 0 ? ' ↓' : ' ↑') : ''}</th>`
+                `<th data-sort="${k}">${esc(label)}${state.sortKey === k ? (state.sortDir < 0 ? ' ↓' : ' ↑') : ''}</th>`
               ).join('')}</tr></thead>
-              <tbody>${models.map(m => `
+              <tbody>${models.map(m => {
+                const rateNote = m.rate
+                  ? `<span class="rate-sub">入 ${fmtRate(m.rate.input)} / 缓 ${fmtRate(m.rate.cached)} / 出 ${fmtRate(m.rate.output)}</span>`
+                  : '';
+                return `
                 <tr>
-                  <td><b>${esc(m.name)}</b></td>
+                  <td><b>${esc(m.name)}</b>${rateNote}</td>
                   <td><b>${esc(m.usdText)}</b></td>
+                  <td><b>${m.convertedTokens > 0 ? fmtCompact(m.convertedTokens) : '—'}</b>${m.convertedTokens > 0 ? `<span class="rate-sub">${fmtInt(m.convertedTokens)}</span>` : ''}</td>
                   <td>${fmtInt(m.totalTokens)}</td>
                   <td>${fmtInt(m.input)}</td>
                   <td>${fmtInt(m.cached)}</td>
@@ -865,15 +1320,43 @@ enum UsageDashboard {
                   <td>${fmtInt(m.reasoning)}</td>
                   <td>${typeof m.tokPerSec === 'number' ? m.tokPerSec.toFixed(1) : '—'}</td>
                   <td>${fmtInt(m.requests)}</td>
-                </tr>`).join('')}</tbody>
+                </tr>`;
+              }).join('')}</tbody>
             </table>`;
           el.querySelectorAll('th[data-sort]').forEach(th => th.onclick = () => {
             const k = th.dataset.sort;
             if (state.sortKey === k) state.sortDir *= -1;
             else { state.sortKey = k; state.sortDir = k === 'name' ? 1 : -1; }
-            renderTable(period);
+            renderTable(provider, period);
           });
         }
+
+        document.getElementById('targetModelSelect').addEventListener('change', e => {
+          const provider = currentProvider();
+          if (!provider) return;
+          state.targetModelByProvider[provider.id] = e.target.value;
+          const period = currentPeriod(provider);
+          renderConverter(provider, period);
+          renderTable(provider, period);
+        });
+        document.querySelectorAll('#codexTierToggle button').forEach(btn => btn.onclick = () => {
+          state.codexFastTarget = btn.dataset.fast === '1';
+          const provider = currentProvider();
+          const period = currentPeriod(provider);
+          renderConverter(provider, period);
+          renderTable(provider, period);
+        });
+        document.querySelectorAll('#priceFilterTabs button').forEach(btn => btn.onclick = () => {
+          state.priceFilter = btn.dataset.filter;
+          document.querySelectorAll('#priceFilterTabs button').forEach(b => b.classList.toggle('active', b === btn));
+          const provider = currentProvider();
+          renderConverter(provider, currentPeriod(provider));
+        });
+        document.getElementById('priceSearchInput').addEventListener('input', e => {
+          state.priceSearch = e.target.value;
+          const provider = currentProvider();
+          renderConverter(provider, currentPeriod(provider));
+        });
 
         document.querySelectorAll('#trendMetricTabs button').forEach(btn => btn.onclick = () => {
           state.trendMetric = btn.dataset.metric;
