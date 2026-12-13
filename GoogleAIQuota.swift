@@ -161,10 +161,16 @@ func parseISO8601Timestamp(_ raw: Any?) -> Double? {
     }
     let fractional = ISO8601DateFormatter()
     fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let date = fractional.date(from: text) { return date.timeIntervalSince1970 }
+    if let date = fractional.date(from: text) {
+        let ts = date.timeIntervalSince1970
+        return ts > 1_000_000_000 ? ts : nil
+    }
     let standard = ISO8601DateFormatter()
     standard.formatOptions = [.withInternetDateTime]
-    if let date = standard.date(from: text) { return date.timeIntervalSince1970 }
+    if let date = standard.date(from: text) {
+        let ts = date.timeIntervalSince1970
+        return ts > 1_000_000_000 ? ts : nil
+    }
     return nil
 }
 

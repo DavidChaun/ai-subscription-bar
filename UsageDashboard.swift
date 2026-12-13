@@ -106,7 +106,7 @@ enum UsageDashboard {
                         "remaining": w.remaining,
                         "usedPercent": w.usedPercent
                     ]
-                    if let reset = w.resetsAt {
+                    if let reset = w.resetsAt, reset.isFinite, reset > 1_000_000_000 {
                         dict["resetsAt"] = reset
                         let formatted = dateFmt.string(from: Date(timeIntervalSince1970: reset))
                         if let suffix = resetCountdownSuffix(for: reset) {

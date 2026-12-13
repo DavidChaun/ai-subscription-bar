@@ -963,7 +963,7 @@ func resetCountdownSuffix(for timestamp: Double, now: Date = Date()) -> String? 
 }
 
 func formatResetText(_ timestamp: Double?, now: Date = Date()) -> String {
-    guard let timestamp else { return "重置时间暂不可用" }
+    guard let timestamp, timestamp.isFinite, timestamp > 1_000_000_000 else { return "重置时间暂不可用" }
     let formatter = DateFormatter()
     formatter.dateFormat = "M月d日 HH:mm"
     let base = "\(formatter.string(from: Date(timeIntervalSince1970: timestamp))) 重置"
@@ -1051,15 +1051,21 @@ func claudeRingQuotaRow(_ windows: [Window], stale: Bool) -> NSView {
         pct.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .bold)
         pct.alignment = .center
         pct.textColor = stale ? .secondaryLabelColor : (window.remaining <= 15 ? quotaConsumptionColor(remaining: Double(window.remaining), stale: false) : .labelColor)
-        let labelTitle = centeredLabel("\(window.label)额度", frame: NSRect(x: originX + 48, y: 36, width: 84, height: 16), size: 11.5, weight: .semibold)
-        let resetText: String
-        if let timestamp = window.resetsAt {
-            resetText = "\(formatter.string(from: Date(timeIntervalSince1970: timestamp))) 重置"
+        let labelTitle = centeredLabel("\(window.label)额度", frame: NSRect(x: originX + 48, y: 39, width: 88, height: 16), size: 11.5, weight: .semibold)
+        if let timestamp = window.resetsAt, timestamp.isFinite, timestamp > 1_000_000_000 {
+            let resetText = "\(formatter.string(from: Date(timeIntervalSince1970: timestamp))) 重置"
+            if let suffix = resetCountdownSuffix(for: timestamp) {
+                let resetLabel = centeredLabel(resetText, frame: NSRect(x: originX + 48, y: 24, width: 88, height: 13), size: 9.5, color: .secondaryLabelColor)
+                let countdownLabel = centeredLabel(suffix, frame: NSRect(x: originX + 48, y: 11, width: 88, height: 12), size: 9.5, color: .secondaryLabelColor)
+                [ring, pct, labelTitle, resetLabel, countdownLabel].forEach { view.addSubview($0) }
+            } else {
+                let resetLabel = centeredLabel(resetText, frame: NSRect(x: originX + 48, y: 18, width: 88, height: 14), size: 10, color: .secondaryLabelColor)
+                [ring, pct, labelTitle, resetLabel].forEach { view.addSubview($0) }
+            }
         } else {
-            resetText = "暂无重置时间"
+            let resetLabel = centeredLabel("暂无重置时间", frame: NSRect(x: originX + 48, y: 18, width: 88, height: 14), size: 10, color: .secondaryLabelColor)
+            [ring, pct, labelTitle, resetLabel].forEach { view.addSubview($0) }
         }
-        let resetLabel = centeredLabel(resetText, frame: NSRect(x: originX + 48, y: 18, width: 84, height: 14), size: 10, color: .secondaryLabelColor)
-        [ring, pct, labelTitle, resetLabel].forEach { view.addSubview($0) }
     }
     return view
 }
@@ -1250,10 +1256,15 @@ func flowQuotaRow(_ flow: FlowQuota, stale: Bool) -> NSView {
     let bar = GlassProgressBar(frame: NSRect(x: 26, y: 27, width: 268, height: 8), progress: Double(flow.remainingPercent), stale: stale)
     bar.setAccessibilityLabel("Google Flow 积分剩余百分比")
     let resetText: String
-    if let timestamp = flow.resetsAt {
+    if let timestamp = flow.resetsAt, timestamp.isFinite, timestamp > 1_000_000_000 {
         let formatter = DateFormatter()
         formatter.dateFormat = "M月d日 HH:mm"
-        resetText = "\(formatter.string(from: Date(timeIntervalSince1970: timestamp))) 月度重置"
+        let base = "\(formatter.string(from: Date(timeIntervalSince1970: timestamp))) 月度重置"
+        if let suffix = resetCountdownSuffix(for: timestamp) {
+            resetText = "\(base) · \(suffix)"
+        } else {
+            resetText = base
+        }
     } else {
         resetText = "月度重置时间暂不可用"
     }
@@ -3455,6 +3466,8 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(resetCountdownSuffix(for: testNow.timeIntervalSince1970 + 1_800, now: testNow) == "30分钟后")
     precondition(resetCountdownSuffix(for: testNow.timeIntervalSince1970 - 60, now: testNow) == nil)
     precondition(formatResetText(testNow.timeIntervalSince1970 + 171_300, now: testNow).hasSuffix("重置 · 2天后"))
+    precondition(formatResetText(0, now: testNow) == "重置时间暂不可用")
+    precondition(parseISO8601Timestamp("1970-01-01T00:00:00Z") == nil)
     try GoogleAIQuotaSelfTest.run()
     print("PASS: 配额解析、Google AI Pro（Gemini / Antigravity / Colab）、本地 Token 统计、账号限流识别、WorkBuddy Chat 转发与 T3 Code 导入")
 } else if CommandLine.arguments.contains("--check-antigravity-usage") {
