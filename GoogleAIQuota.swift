@@ -360,11 +360,71 @@ enum AntigravityQuotaReader {
 
     // MARK: Strategy 1 — Local Language Server
 
+    struct DaemonDiscoveryCandidate: Equatable {
+        let pid: Int?
+        let httpsPort: Int?
+        let httpPort: Int?
+        let csrfToken: String
+    }
+
     private struct LocalServerCandidate {
         let pid: Int
         let csrfToken: String
         let extensionPort: Int?
         let extensionCsrf: String?
+    }
+
+    static func parseDaemonDiscoveryJSON(_ data: Data) -> DaemonDiscoveryCandidate? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let csrf = ((json["csrfToken"] as? String) ?? (json["csrf_token"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !csrf.isEmpty else { return nil }
+        func intField(_ keys: [String]) -> Int? {
+            for key in keys {
+                if let n = json[key] as? Int, n > 0 { return n }
+                if let n = json[key] as? Double, n.isFinite, Int(n) > 0 { return Int(n) }
+                if let s = json[key] as? String, let n = Int(s), n > 0 { return n }
+            }
+            return nil
+        }
+        let httpsPort = intField(["httpsPort", "https_port"])
+        let httpPort = intField(["httpPort", "http_port"])
+        guard httpsPort != nil || httpPort != nil else { return nil }
+        let pid = intField(["pid"])
+        return DaemonDiscoveryCandidate(pid: pid, httpsPort: httpsPort, httpPort: httpPort, csrfToken: csrf)
+    }
+
+    private static func isProcessAlive(_ pid: Int) -> Bool {
+        guard pid > 0 else { return false }
+        if kill(pid_t(pid), 0) == 0 { return true }
+        return errno == EPERM
+    }
+
+    private static func discoverDaemonJSONServers(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [DaemonDiscoveryCandidate] {
+        let fm = FileManager.default
+        let dirs = [
+            home.appendingPathComponent(".gemini/antigravity/daemon", isDirectory: true),
+            home.appendingPathComponent(".gemini/antigravity-cli/daemon", isDirectory: true)
+        ]
+        var files: [(URL, Date)] = []
+        for dir in dirs where fm.fileExists(atPath: dir.path) {
+            guard let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) else {
+                continue
+            }
+            for url in entries where url.pathExtension.lowercased() == "json" {
+                let mod = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                files.append((url, mod))
+            }
+        }
+        files.sort { $0.1 > $1.1 }
+        var results: [DaemonDiscoveryCandidate] = []
+        for (url, _) in files {
+            guard let data = try? Data(contentsOf: url),
+                  let candidate = parseDaemonDiscoveryJSON(data) else { continue }
+            if let pid = candidate.pid, !isProcessAlive(pid) { continue }
+            results.append(candidate)
+        }
+        return results
     }
 
     private static func discoverLocalServers() -> [LocalServerCandidate] {
@@ -422,6 +482,19 @@ enum AntigravityQuotaReader {
     }
 
     private static func readFromLocalLanguageServer() throws -> Quota? {
+        // 1a. Antigravity 2.41+ writes live port & CSRF metadata to ~/.gemini/antigravity/daemon/*.json
+        for daemon in discoverDaemonJSONServers() {
+            if let httpsPort = daemon.httpsPort,
+               let quota = tryLocalEndpoint(scheme: "https", port: httpsPort, csrf: daemon.csrfToken) {
+                return quota
+            }
+            if let httpPort = daemon.httpPort,
+               let quota = tryLocalEndpoint(scheme: "http", port: httpPort, csrf: daemon.csrfToken) {
+                return quota
+            }
+        }
+
+        // 1b. Legacy Antigravity versions pass --csrf_token directly on the language_server command line
         let servers = discoverLocalServers()
         guard !servers.isEmpty else { return nil }
         for server in servers {
@@ -1359,6 +1432,8 @@ enum ColabQuotaReader {
         var req = URLRequest(url: URL(string: ccuEndpoint)!)
         req.httpMethod = "GET"
         req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        req.setValue("Google", forHTTPHeaderField: "X-Colab-Tunnel")
+        req.setValue("https://colab.research.google.com", forHTTPHeaderField: "Origin")
         req.setValue("https://colab.research.google.com/", forHTTPHeaderField: "Referer")
         req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
                      forHTTPHeaderField: "User-Agent")
@@ -1376,6 +1451,7 @@ enum ColabQuotaReader {
         var req = URLRequest(url: URL(string: ccuEndpoint)!)
         req.httpMethod = "GET"
         req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("Google", forHTTPHeaderField: "X-Colab-Tunnel")
         let (data, resp) = try synchronousHTTPRequest(req, timeout: 12)
         guard (200..<300).contains(resp.statusCode) else {
             throw GoogleQuotaError.network("Colab 接口返回 HTTP \(resp.statusCode)")
@@ -1659,6 +1735,12 @@ enum GoogleAIQuotaSelfTest {
         try FileManager.default.createDirectory(at: colabCredDir, withIntermediateDirectories: true)
         try Data(#"{"token":"abc"}"#.utf8).write(to: colabCredDir.appendingPathComponent("credentials.json"))
         precondition(ColabQuotaReader.hasLocalColabCLICredentials(home: credTemp))
+
+        // 12. Antigravity 2.41+ daemon JSON discovery parser
+        let daemonJSON = #"{"pid":97859,"httpsPort":59102,"httpPort":59103,"lsVersion":"2.41.1","csrfToken":"tok-abc"}"#
+        let daemon = AntigravityQuotaReader.parseDaemonDiscoveryJSON(Data(daemonJSON.utf8))
+        precondition(daemon == AntigravityQuotaReader.DaemonDiscoveryCandidate(pid: 97859, httpsPort: 59102, httpPort: 59103, csrfToken: "tok-abc"))
+        precondition(AntigravityQuotaReader.parseDaemonDiscoveryJSON(Data(#"{"pid":1,"httpsPort":59102}"#.utf8)) == nil)
     }
 }
 
