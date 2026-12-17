@@ -216,6 +216,25 @@ func inferWindowMinutes(from identifier: String?, displayName: String? = nil) ->
     return nil
 }
 
+/// Builds a non-interactive environment for quota CLI subprocesses and prepends a
+/// no-op `open` shim to PATH so background polling can never pop open browser tabs.
+func nonInteractiveCLIEnvironment(basePath: String, shimDirectory: URL) -> [String: String] {
+    let fm = FileManager.default
+    let shimBin = shimDirectory.appendingPathComponent("no-open-bin", isDirectory: true)
+    try? fm.createDirectory(at: shimBin, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let openShim = shimBin.appendingPathComponent("open")
+    let script = Data("#!/bin/sh\nexit 1\n".utf8)
+    _ = fm.createFile(atPath: openShim.path, contents: script, attributes: [.posixPermissions: 0o700])
+    var env = ProcessInfo.processInfo.environment
+    env["PATH"] = "\(shimBin.path):\(basePath):" + (env["PATH"] ?? "")
+    env["BROWSER"] = "/usr/bin/false"
+    env["NO_BROWSER"] = "1"
+    env["CI"] = "1"
+    env["TERM"] = "dumb"
+    env["DISPLAY"] = ""
+    return env
+}
+
 // MARK: - Antigravity Quota Reader
 
 enum AntigravityQuotaReader {
@@ -258,6 +277,52 @@ enum AntigravityQuotaReader {
         return executable(named: "agy")
     }
 
+    private static let cliCooldownLock = NSLock()
+    private static var lastCLIFailureAt: Date?
+    private static let cliFailureCooldown: TimeInterval = 300
+
+    static var oauthCredentialPaths: [URL] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return [
+            home.appendingPathComponent(".gemini/antigravity-cli/antigravity-oauth-token"),
+            home.appendingPathComponent(".codexbar/antigravity/oauth_creds.json")
+        ]
+    }
+
+    /// Returns true only when a local OAuth credential file exists with a non-empty token,
+    /// preventing `agy` from launching an interactive browser OAuth flow during background polling.
+    static func hasLocalOAuthCredentials(in paths: [URL] = oauthCredentialPaths) -> Bool {
+        for url in paths where FileManager.default.fileExists(atPath: url.path) {
+            guard let data = try? Data(contentsOf: url),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            for key in ["access_token", "accessToken", "refresh_token", "refreshToken"] {
+                if let value = json[key] as? String, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func isCLIInCooldown(now: Date = Date()) -> Bool {
+        cliCooldownLock.lock()
+        defer { cliCooldownLock.unlock() }
+        guard let last = lastCLIFailureAt else { return false }
+        return now.timeIntervalSince(last) < cliFailureCooldown
+    }
+
+    private static func recordCLIFailure(now: Date = Date()) {
+        cliCooldownLock.lock()
+        lastCLIFailureAt = now
+        cliCooldownLock.unlock()
+    }
+
+    private static func clearCLIFailure() {
+        cliCooldownLock.lock()
+        lastCLIFailureAt = nil
+        cliCooldownLock.unlock()
+    }
+
     static func readQuota() throws -> Quota {
         var errors: [String] = []
 
@@ -266,16 +331,7 @@ enum AntigravityQuotaReader {
             return local
         }
 
-        // 2. Try agy CLI print mode (`agy -p /usage --output-format json`)
-        if let agyPath = agyExecutable() {
-            do {
-                return try readFromAgyCLI(path: agyPath)
-            } catch {
-                errors.append(error.localizedDescription)
-            }
-        }
-
-        // 3. Try local OAuth credentials directly against Cloud Code retrieveUserQuotaSummary
+        // 2. Try local OAuth credentials directly against Cloud Code retrieveUserQuotaSummary (pure HTTP, never opens browser)
         if let token = loadAntigravityAccessToken() {
             do {
                 return try readFromCloudCodeOAuth(accessToken: token)
@@ -284,10 +340,22 @@ enum AntigravityQuotaReader {
             }
         }
 
+        // 3. Only fall back to `agy` CLI if local OAuth credentials already exist and CLI is not in failure cooldown
+        if hasLocalOAuthCredentials(), !isCLIInCooldown(), let agyPath = agyExecutable() {
+            do {
+                let quota = try readFromAgyCLI(path: agyPath)
+                clearCLIFailure()
+                return quota
+            } catch {
+                recordCLIFailure()
+                errors.append(error.localizedDescription)
+            }
+        }
+
         if let first = errors.first {
             throw GoogleQuotaError.network(first)
         }
-        throw GoogleQuotaError.missingAuth("未检测到运行中的 Antigravity 或已登录的 agy CLI，请先启动 Antigravity 或运行 agy 登录")
+        throw GoogleQuotaError.missingAuth("未检测到运行中的 Antigravity 或本地 OAuth 凭据，请先启动 Antigravity 或在终端运行 agy 登录")
     }
 
     // MARK: Strategy 1 — Local Language Server
@@ -403,23 +471,23 @@ enum AntigravityQuotaReader {
         return nil
     }
 
-    // MARK: Strategy 2 — agy CLI Print Mode
+    // MARK: Strategy 3 — agy CLI Print Mode (Non-Interactive Only)
 
     private static func readFromAgyCLI(path: String) throws -> Quota {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ai-subscription-bar-agy-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
         let process = Process()
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = ["-p", "/usage", "--output-format", "json"]
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
+        var env = nonInteractiveCLIEnvironment(basePath: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", shimDirectory: tempDir)
         env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-        env["BROWSER"] = "/usr/bin/false"
         process.environment = env
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ai-subscription-bar-agy-\(UUID().uuidString)")
-        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
         process.currentDirectoryURL = tempDir
 
         do { try process.run() }
@@ -445,12 +513,7 @@ enum AntigravityQuotaReader {
     // MARK: Strategy 3 — Cloud Code OAuth Fallback
 
     private static func loadAntigravityAccessToken() -> String? {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let candidates = [
-            home.appendingPathComponent(".gemini/antigravity-cli/antigravity-oauth-token"),
-            home.appendingPathComponent(".codexbar/antigravity/oauth_creds.json")
-        ]
-        for url in candidates where FileManager.default.fileExists(atPath: url.path) {
+        for url in oauthCredentialPaths where FileManager.default.fileExists(atPath: url.path) {
             guard let data = try? Data(contentsOf: url),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
             let token = (json["access_token"] as? String) ?? (json["accessToken"] as? String)
@@ -1155,20 +1218,70 @@ enum ColabQuotaReader {
         return executable(named: "colab")
     }
 
+    private static let cliCooldownLock = NSLock()
+    private static var lastCLIFailureAt: Date?
+    private static let cliFailureCooldown: TimeInterval = 300
+
+    /// Checks whether `google-colab-cli` already has a local credentials/token file on disk
+    /// so background polling will never trigger an interactive browser OAuth flow.
+    static func hasLocalColabCLICredentials(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Bool {
+        let fm = FileManager.default
+        let candidateDirs = [
+            home.appendingPathComponent(".config/colab"),
+            home.appendingPathComponent(".config/google-colab-cli"),
+            home.appendingPathComponent(".local/share/colab"),
+            home.appendingPathComponent("Library/Application Support/colab"),
+            home.appendingPathComponent(".colab")
+        ]
+        for dir in candidateDirs where fm.fileExists(atPath: dir.path) {
+            guard let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else {
+                continue
+            }
+            for item in entries {
+                let name = item.lastPathComponent.lowercased()
+                guard name.hasSuffix(".json") || name.contains("token") || name.contains("cred") || name.contains("auth") else {
+                    continue
+                }
+                let size = (try? item.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                if size > 2 { return true }
+            }
+        }
+        return false
+    }
+
+    static func hasGcloudADCCredentials(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Bool {
+        let fm = FileManager.default
+        if let custom = ProcessInfo.processInfo.environment["GOOGLE_APPLICATION_CREDENTIALS"],
+           !custom.isEmpty, fm.fileExists(atPath: custom) {
+            return true
+        }
+        let defaultADC = home.appendingPathComponent(".config/gcloud/application_default_credentials.json")
+        return fm.fileExists(atPath: defaultADC.path)
+    }
+
+    private static func isCLIInCooldown(now: Date = Date()) -> Bool {
+        cliCooldownLock.lock()
+        defer { cliCooldownLock.unlock() }
+        guard let last = lastCLIFailureAt else { return false }
+        return now.timeIntervalSince(last) < cliFailureCooldown
+    }
+
+    private static func recordCLIFailure(now: Date = Date()) {
+        cliCooldownLock.lock()
+        lastCLIFailureAt = now
+        cliCooldownLock.unlock()
+    }
+
+    private static func clearCLIFailure() {
+        cliCooldownLock.lock()
+        lastCLIFailureAt = nil
+        cliCooldownLock.unlock()
+    }
+
     static func readQuota(cookieHeader: String?, baselineUnits: Double = defaultBaselineUnits, allowChromeCookies: Bool = true) throws -> ColabQuota {
         var lastError: Error?
 
-        // 1. Prefer `colab usage` CLI if installed
-        if let colabPath = colabExecutable() {
-            do {
-                let output = try runExecutable(path: colabPath, arguments: ["usage"], timeout: 15)
-                return try parseColabCLIUsageOutput(output, baselineUnits: baselineUnits)
-            } catch {
-                lastError = error
-            }
-        }
-
-        // 2. Try direct GET https://colab.research.google.com/tun/m/ccu-info with Cookie (manual or Chrome)
+        // 1. Prefer direct GET https://colab.research.google.com/tun/m/ccu-info with Cookie (pure HTTP, never opens browser)
         let manualCookie = cookieHeader?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveCookie: String? = (manualCookie?.isEmpty == false)
             ? manualCookie
@@ -1181,8 +1294,9 @@ enum ColabQuotaReader {
             }
         }
 
-        // 3. Try gcloud application-default access token if available
-        if let gcloud = executable(named: "gcloud"),
+        // 2. Try gcloud application-default access token only if ADC credentials already exist
+        if hasGcloudADCCredentials(),
+           let gcloud = executable(named: "gcloud"),
            let token = try? runExecutable(path: gcloud, arguments: ["auth", "application-default", "print-access-token"], timeout: 5)
                 .trimmingCharacters(in: .whitespacesAndNewlines),
            !token.isEmpty {
@@ -1193,22 +1307,42 @@ enum ColabQuotaReader {
             }
         }
 
+        // 3. Only fall back to `colab usage` CLI if local credentials already exist and CLI is not in failure cooldown
+        if hasLocalColabCLICredentials(), !isCLIInCooldown(), let colabPath = colabExecutable() {
+            do {
+                let output = try runExecutable(path: colabPath, arguments: ["usage"], timeout: 15)
+                let quota = try parseColabCLIUsageOutput(output, baselineUnits: baselineUnits)
+                clearCLIFailure()
+                return quota
+            } catch {
+                recordCLIFailure()
+                lastError = error
+            }
+        }
+
         if let lastError { throw lastError }
-        throw GoogleQuotaError.missingAuth("请安装 colab CLI 登录，或在「设置」中填写 Google Cookie 以查看 Colab 算力单元")
+        throw GoogleQuotaError.missingAuth("请在 Chrome 中登录 colab.research.google.com，或在「设置」中填写 Google Cookie 以查看 Colab 算力单元")
     }
 
     private static func runExecutable(path: String, arguments: [String], timeout: TimeInterval) throws -> String {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ai-subscription-bar-colab-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
         let process = Process(), output = Pipe()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = output
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(FileManager.default.homeDirectoryForCurrentUser.path)/.local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
-        process.environment = env
+        let basePath = "/opt/homebrew/bin:/usr/local/bin:\(FileManager.default.homeDirectoryForCurrentUser.path)/.local/bin:/usr/bin:/bin"
+        process.environment = nonInteractiveCLIEnvironment(basePath: basePath, shimDirectory: tempDir)
         try process.run()
         let timeoutTask = DispatchWorkItem {
             if process.isRunning { process.terminate() }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
+                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            }
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timeoutTask)
         defer { timeoutTask.cancel() }
@@ -1506,6 +1640,25 @@ enum GoogleAIQuotaSelfTest {
 
         // 10. Google Flow & Flow Music credit parsers
         try GoogleFlowQuotaSelfTest.run()
+
+        // 11. Local credential gating prevents unauthenticated CLI browser OAuth popups
+        let credTemp = FileManager.default.temporaryDirectory.appendingPathComponent("ai-subscription-bar-cred-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: credTemp) }
+        try FileManager.default.createDirectory(at: credTemp, withIntermediateDirectories: true)
+        let missingToken = credTemp.appendingPathComponent("missing.json")
+        precondition(!AntigravityQuotaReader.hasLocalOAuthCredentials(in: [missingToken]))
+        let emptyToken = credTemp.appendingPathComponent("empty.json")
+        try Data(#"{"access_token":""}"#.utf8).write(to: emptyToken)
+        precondition(!AntigravityQuotaReader.hasLocalOAuthCredentials(in: [emptyToken]))
+        let validToken = credTemp.appendingPathComponent("valid.json")
+        try Data(#"{"refresh_token":"rt_123"}"#.utf8).write(to: validToken)
+        precondition(AntigravityQuotaReader.hasLocalOAuthCredentials(in: [validToken]))
+
+        precondition(!ColabQuotaReader.hasLocalColabCLICredentials(home: credTemp))
+        let colabCredDir = credTemp.appendingPathComponent(".config/colab", isDirectory: true)
+        try FileManager.default.createDirectory(at: colabCredDir, withIntermediateDirectories: true)
+        try Data(#"{"token":"abc"}"#.utf8).write(to: colabCredDir.appendingPathComponent("credentials.json"))
+        precondition(ColabQuotaReader.hasLocalColabCLICredentials(home: credTemp))
     }
 }
 
