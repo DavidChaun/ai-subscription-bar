@@ -657,8 +657,10 @@ enum AntigravityQuotaReader {
         guard let root = try? JSONSerialization.jsonObject(with: stripGoogleXSSIPrefix(data)) as? [String: Any] else {
             throw GoogleQuotaError.parse("Antigravity 返回了无法识别的 JSON")
         }
+        let responseObj = root["response"] as? [String: Any]
         let groups: [[String: Any]]? =
             (root["groups"] as? [[String: Any]])
+            ?? (responseObj?["groups"] as? [[String: Any]])
             ?? ((root["command"] as? [String: Any])?["data"] as? [String: Any])?["groups"] as? [[String: Any]]
             ?? (root["data"] as? [String: Any])?["groups"] as? [[String: Any]]
         guard let groups, !groups.isEmpty else {
@@ -667,6 +669,8 @@ enum AntigravityQuotaReader {
 
         let plan = (root["planName"] as? String)
             ?? ((root["plan"] as? [String: Any])?["name"] as? String)
+            ?? (responseObj?["planName"] as? String)
+            ?? ((responseObj?["plan"] as? [String: Any])?["name"] as? String)
             ?? defaultPlan
 
         var byID: [String: Bucket] = [:]
@@ -1736,11 +1740,16 @@ enum GoogleAIQuotaSelfTest {
         try Data(#"{"token":"abc"}"#.utf8).write(to: colabCredDir.appendingPathComponent("credentials.json"))
         precondition(ColabQuotaReader.hasLocalColabCLICredentials(home: credTemp))
 
-        // 12. Antigravity 2.41+ daemon JSON discovery parser
+        // 12. Antigravity 2.41+ daemon JSON discovery parser & wrapped RetrieveUserQuotaSummary response
         let daemonJSON = #"{"pid":97859,"httpsPort":59102,"httpPort":59103,"lsVersion":"2.41.1","csrfToken":"tok-abc"}"#
         let daemon = AntigravityQuotaReader.parseDaemonDiscoveryJSON(Data(daemonJSON.utf8))
         precondition(daemon == AntigravityQuotaReader.DaemonDiscoveryCandidate(pid: 97859, httpsPort: 59102, httpPort: 59103, csrfToken: "tok-abc"))
         precondition(AntigravityQuotaReader.parseDaemonDiscoveryJSON(Data(#"{"pid":1,"httpsPort":59102}"#.utf8)) == nil)
+        let wrappedSummary = #"{"response":{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.03,"resetTime":"2026-12-19T03:24:25Z"},{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.89,"resetTime":"2026-12-17T04:10:51Z"}]}]}}"#
+        let wrappedQuota = try AntigravityQuotaReader.parseQuotaSummaryJSON(Data(wrappedSummary.utf8), defaultPlan: "Pro")
+        precondition(wrappedQuota.buckets.count == 1)
+        precondition(wrappedQuota.buckets[0].1.primary?.remaining == 89)
+        precondition(wrappedQuota.buckets[0].1.secondary?.remaining == 3)
     }
 }
 
