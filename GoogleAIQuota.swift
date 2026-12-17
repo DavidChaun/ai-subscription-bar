@@ -1299,11 +1299,12 @@ enum ColabQuotaReader {
     private static var lastCLIFailureAt: Date?
     private static let cliFailureCooldown: TimeInterval = 300
 
-    /// Checks whether `google-colab-cli` already has a local credentials/token file on disk
+    /// Checks whether `google-colab-cli` has already been initialized/configured on disk
     /// so background polling will never trigger an interactive browser OAuth flow.
     static func hasLocalColabCLICredentials(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Bool {
         let fm = FileManager.default
         let candidateDirs = [
+            home.appendingPathComponent(".config/colab-cli"),
             home.appendingPathComponent(".config/colab"),
             home.appendingPathComponent(".config/google-colab-cli"),
             home.appendingPathComponent(".local/share/colab"),
@@ -1357,9 +1358,24 @@ enum ColabQuotaReader {
 
     static func readQuota(cookieHeader: String?, baselineUnits: Double = defaultBaselineUnits, allowChromeCookies: Bool = true) throws -> ColabQuota {
         var lastError: Error?
-
-        // 1. Prefer direct GET https://colab.research.google.com/tun/m/ccu-info with Cookie (pure HTTP, never opens browser)
         let manualCookie = cookieHeader?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. If user did not override with a manual Cookie and `google-colab-cli` is already configured,
+        //    run `colab usage` in non-interactive mode (with open shim + 300s failure cooldown).
+        if (manualCookie == nil || manualCookie?.isEmpty == true),
+           hasLocalColabCLICredentials(), !isCLIInCooldown(), let colabPath = colabExecutable() {
+            do {
+                let output = try runExecutable(path: colabPath, arguments: ["usage"], timeout: 15)
+                let quota = try parseColabCLIUsageOutput(output, baselineUnits: baselineUnits)
+                clearCLIFailure()
+                return quota
+            } catch {
+                recordCLIFailure()
+                lastError = error
+            }
+        }
+
+        // 2. Direct GET https://colab.research.google.com/tun/m/ccu-info with Cookie (pure HTTP, never opens browser)
         let effectiveCookie: String? = (manualCookie?.isEmpty == false)
             ? manualCookie
             : (allowChromeCookies ? ChromeCookieReader.readCookieHeader(forHosts: [".google.com", "google.com", "colab.research.google.com", ".colab.research.google.com"]) : nil)
@@ -1371,7 +1387,7 @@ enum ColabQuotaReader {
             }
         }
 
-        // 2. Try gcloud application-default access token only if ADC credentials already exist
+        // 3. Try gcloud application-default access token only if ADC credentials already exist
         if hasGcloudADCCredentials(),
            let gcloud = executable(named: "gcloud"),
            let token = try? runExecutable(path: gcloud, arguments: ["auth", "application-default", "print-access-token"], timeout: 5)
@@ -1380,19 +1396,6 @@ enum ColabQuotaReader {
             do {
                 return try readFromColabBearer(accessToken: token, baselineUnits: baselineUnits)
             } catch {
-                lastError = error
-            }
-        }
-
-        // 3. Only fall back to `colab usage` CLI if local credentials already exist and CLI is not in failure cooldown
-        if hasLocalColabCLICredentials(), !isCLIInCooldown(), let colabPath = colabExecutable() {
-            do {
-                let output = try runExecutable(path: colabPath, arguments: ["usage"], timeout: 15)
-                let quota = try parseColabCLIUsageOutput(output, baselineUnits: baselineUnits)
-                clearCLIFailure()
-                return quota
-            } catch {
-                recordCLIFailure()
                 lastError = error
             }
         }
@@ -1735,9 +1738,9 @@ enum GoogleAIQuotaSelfTest {
         precondition(AntigravityQuotaReader.hasLocalOAuthCredentials(in: [validToken]))
 
         precondition(!ColabQuotaReader.hasLocalColabCLICredentials(home: credTemp))
-        let colabCredDir = credTemp.appendingPathComponent(".config/colab", isDirectory: true)
+        let colabCredDir = credTemp.appendingPathComponent(".config/colab-cli", isDirectory: true)
         try FileManager.default.createDirectory(at: colabCredDir, withIntermediateDirectories: true)
-        try Data(#"{"token":"abc"}"#.utf8).write(to: colabCredDir.appendingPathComponent("credentials.json"))
+        try Data(#"{"enable_update_check":false}"#.utf8).write(to: colabCredDir.appendingPathComponent("settings.json"))
         precondition(ColabQuotaReader.hasLocalColabCLICredentials(home: credTemp))
 
         // 12. Antigravity 2.41+ daemon JSON discovery parser & wrapped RetrieveUserQuotaSummary response
