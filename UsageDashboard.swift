@@ -1059,7 +1059,7 @@ enum UsageDashboard {
           let ordered = buckets;
           if (provider.id === 'antigravity') {
             const wantsClaude = lower.includes('claude') || lower.includes('gpt');
-            const wantsGemini = lower.includes('gemini');
+            const wantsGemini = lower.includes('gemini') || lower.includes('orchestrator');
             ordered = buckets.slice().sort((a, b) => {
               const an = (a.name || '').toLowerCase(), bn = (b.name || '').toLowerCase();
               const aHit = wantsClaude ? (an.includes('claude') || an.includes('gpt')) : (wantsGemini ? an.includes('gemini') : false);

@@ -186,6 +186,7 @@ enum AntigravityPricing {
         "gemini-3.7-flash": Rate(input: Decimal(string: "0.75")!, cached: Decimal(string: "0.075")!, output: Decimal(string: "3.75")!),
         "gemini-3.8-flash": Rate(input: Decimal(string: "0.75")!, cached: Decimal(string: "0.075")!, output: Decimal(string: "3.75")!),
         "gemini-4-hydrogen": Rate(input: Decimal(string: "1.50")!, cached: Decimal(string: "0.075")!, output: Decimal(string: "7.50")!),
+        "gemini-4-helium": Rate(input: Decimal(string: "1.50")!, cached: Decimal(string: "0.075")!, output: Decimal(string: "7.50")!),
         "gemini-4-argon": Rate(input: 2, cached: Decimal(string: "0.10")!, output: 10),
         "gemini-4-carbon": Rate(input: 2, cached: Decimal(string: "0.10")!, output: 10),
         "gemini-4-neon": Rate(input: 3, cached: Decimal(string: "0.15")!, output: 15),
@@ -226,7 +227,13 @@ enum AntigravityPricing {
     }()
 
     static func rate(for model: String, at date: Date) -> Rate? {
-        scheduledRates[model]?.last(where: { date >= $0.since })?.rate ?? rates[model]
+        let pricingModel: String
+        switch model {
+        case "orchestrator-carbon": pricingModel = "gemini-4-carbon"
+        case "orchestrator-neon", "orchestrator": pricingModel = "gemini-4-neon"
+        default: pricingModel = model
+        }
+        return scheduledRates[pricingModel]?.last(where: { date >= $0.since })?.rate ?? rates[pricingModel]
     }
 
     /// Maps Antigravity placeholders, config IDs, and display names to canonical model IDs.
@@ -243,6 +250,12 @@ enum AntigravityPricing {
         if joined.contains("placeholder_m26") { return "claude-opus-4.6" }
 
         // Explicit model names
+        if joined.contains("orchestrator") {
+            if joined.contains("carbon") { return "orchestrator-carbon" }
+            if joined.contains("neon") { return "orchestrator-neon" }
+            return "orchestrator"
+        }
+        if joined.contains("helium") { return "gemini-4-helium" }
         if joined.contains("hydrogen") { return "gemini-4-hydrogen" }
         if joined.contains("carbon") { return "gemini-4-carbon" }
         if joined.contains("argon") { return "gemini-4-argon" }
@@ -305,7 +318,7 @@ enum AntigravityPricing {
                 cacheWrite: Decimal(write) * writeRate / 1_000_000,
                 output: Decimal(amounts.output) * outRate / 1_000_000,
                 reasoning: Decimal(amounts.reasoning ?? 0) * outRate / 1_000_000,
-                serviceTiers: [isLong ? "长上下文 (>200k)" : "标准"]
+                serviceTiers: [model.hasPrefix("orchestrator") ? "Orchestrator（按规划模型估价）" : (isLong ? "长上下文 (>200k)" : "标准")]
             )
         }
         if model.hasPrefix("gpt-") {
@@ -852,6 +865,12 @@ final class AntigravityTokenUsageReader {
                                                   at: iso.date(from: "2026-11-30T23:59:59Z")!).total == 12)
         precondition(AntigravityPricing.breakdown(model: "gemini-4-carbon", amounts: carbonAmounts,
                                                   at: iso.date(from: "2026-12-01T00:00:00Z")!).total == 24)
+        precondition(AntigravityPricing.normalizeModel(displayName: "Gemini Helium (High)", modelEnum: nil, configID: "gemini-helium") == "gemini-4-helium")
+        precondition(AntigravityPricing.breakdown(model: "gemini-4-helium", amounts: carbonAmounts, at: now).total == Decimal(string: "9.00")!)
+        precondition(AntigravityPricing.normalizeModel(displayName: "Orchestrator (Neon)", modelEnum: "MODEL_PLACEHOLDER_M537", configID: "gemini-pro-orchestrator-neon") == "orchestrator-neon")
+        precondition(AntigravityPricing.normalizeModel(displayName: "Orchestrator (Carbon)", modelEnum: nil, configID: "gemini-pro-orchestrator-carbon") == "orchestrator-carbon")
+        let orchNeonCost = AntigravityPricing.breakdown(model: "orchestrator-neon", amounts: carbonAmounts, at: now)
+        precondition(orchNeonCost.total == 18 && orchNeonCost.serviceTiers.contains("Orchestrator（按规划模型估价）"))
         let geminiPerf = today.performance[CodexTokenUsageGroup(model: "gemini-3.1-pro", tier: .standard)]
         precondition(geminiPerf?.average == 100.0 && geminiPerf?.samples == 1)
         let claudePerf = today.performance[CodexTokenUsageGroup(model: "claude-sonnet-4.6", tier: .standard)]
