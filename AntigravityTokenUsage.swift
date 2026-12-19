@@ -486,8 +486,11 @@ final class AntigravityTokenUsageReader {
         for record in records where record.occurredAt >= querySince.timeIntervalSince1970 && record.occurredAt <= now.timeIntervalSince1970 {
             let date = Date(timeIntervalSince1970: record.occurredAt)
             let dayKey = dayFormatter.string(from: date)
-            let group = CodexTokenUsageGroup(model: record.model, tier: .standard)
-            let costs = AntigravityPricing.breakdown(model: record.model, amounts: record.amounts, at: date)
+            let normalizedModel = (record.model == "未记录模型" || record.model == "未确认模型")
+                ? record.model
+                : AntigravityPricing.normalizeModel(displayName: record.model, modelEnum: nil, configID: nil)
+            let group = CodexTokenUsageGroup(model: normalizedModel, tier: .standard)
+            let costs = AntigravityPricing.breakdown(model: normalizedModel, amounts: record.amounts, at: date)
             if costs.serviceTiers.contains("未收录费率") {
                 unpricedModels.insert(record.model)
             }
@@ -871,6 +874,32 @@ final class AntigravityTokenUsageReader {
         precondition(AntigravityPricing.normalizeModel(displayName: "Orchestrator (Carbon)", modelEnum: nil, configID: "gemini-pro-orchestrator-carbon") == "orchestrator-carbon")
         let orchNeonCost = AntigravityPricing.breakdown(model: "orchestrator-neon", amounts: carbonAmounts, at: now)
         precondition(orchNeonCost.total == 18 && orchNeonCost.serviceTiers.contains("Orchestrator（按规划模型估价）"))
+        // Sync merge normalization & self-healing for Antigravity model upgrades
+        let syncAmounts = CodexTokenAmounts(input: 1000, cached: 0, cacheWrite: 0, output: 200, reasoning: 0)
+        var mergeWarnings = Set<String>()
+        let singleRawHelium = CodexUsageRecord(timestamp: "2026-12-19T03:00:00Z", occurredAt: 1_797_649_200,
+                                               model: "Gemini Helium (XHigh)", serviceTier: "default",
+                                               cumulative: nil, amounts: syncAmounts, source: "antigravity")
+        let singleMerged = CodexUsageRecord.merged([singleRawHelium], warnings: &mergeWarnings)
+        precondition(singleMerged.count == 1 && singleMerged[0].model == "gemini-4-helium" && mergeWarnings.isEmpty)
+        let normHelium = CodexUsageRecord(timestamp: "2026-12-19T03:00:00Z", occurredAt: 1_797_649_200,
+                                          model: "gemini-4-helium", serviceTier: "default",
+                                          cumulative: nil, amounts: syncAmounts, source: "antigravity")
+        let heliumMerged = CodexUsageRecord.merged([singleRawHelium, normHelium], warnings: &mergeWarnings)
+        precondition(heliumMerged.count == 1 && heliumMerged[0].model == "gemini-4-helium" && mergeWarnings.isEmpty)
+        let poisonedHelium = CodexUsageRecord(timestamp: "2026-12-19T03:00:00Z", occurredAt: 1_797_649_200,
+                                              model: "未确认模型", serviceTier: "conflict",
+                                              cumulative: nil, amounts: syncAmounts, source: "antigravity")
+        let healedHelium = CodexUsageRecord.merged([poisonedHelium, normHelium], warnings: &mergeWarnings)
+        precondition(healedHelium.count == 1 && healedHelium[0].model == "gemini-4-helium" && mergeWarnings.isEmpty)
+        let oldOrch = CodexUsageRecord(timestamp: "2026-12-19T03:01:00Z", occurredAt: 1_797_649_260,
+                                       model: "gemini-4-neon", serviceTier: "default",
+                                       cumulative: nil, amounts: syncAmounts, source: "antigravity")
+        let newOrch = CodexUsageRecord(timestamp: "2026-12-19T03:01:00Z", occurredAt: 1_797_649_260,
+                                       model: "orchestrator-neon", serviceTier: "default",
+                                       cumulative: nil, amounts: syncAmounts, source: "antigravity")
+        let orchMerged = CodexUsageRecord.merged([oldOrch, newOrch], warnings: &mergeWarnings)
+        precondition(orchMerged.count == 1 && orchMerged[0].model == "orchestrator-neon" && mergeWarnings.isEmpty)
         let geminiPerf = today.performance[CodexTokenUsageGroup(model: "gemini-3.1-pro", tier: .standard)]
         precondition(geminiPerf?.average == 100.0 && geminiPerf?.samples == 1)
         let claudePerf = today.performance[CodexTokenUsageGroup(model: "claude-sonnet-4.6", tier: .standard)]

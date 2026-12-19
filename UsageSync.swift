@@ -71,6 +71,13 @@ struct CodexUsageRecord: Codable, Equatable {
             return "event:" + record.id
         }
         let exact = groups.values.map { copies in
+            func canonicalModel(_ record: CodexUsageRecord) -> String {
+                guard record.source == "antigravity",
+                      record.model != "未记录模型", record.model != "未确认模型" else {
+                    return record.model
+                }
+                return AntigravityPricing.normalizeModel(displayName: record.model, modelEnum: nil, configID: nil)
+            }
             let native = copies.first { $0.source == "native" }
             let preferNative = native.map { original in copies.contains { $0.amounts != original.amounts } } ?? false
             let first = copies.min {
@@ -83,12 +90,32 @@ struct CodexUsageRecord: Codable, Equatable {
                 }
                 return $0.timestamp == $1.timestamp ? $0.id < $1.id : $0.timestamp < $1.timestamp
             }!
-            if copies.count == 1 { return first }
-            let models = Set(copies.map(\.model).filter { $0 != "未记录模型" && $0 != "未确认模型" })
+            if copies.count == 1 {
+                if first.source == "antigravity" {
+                    let norm = canonicalModel(first)
+                    if norm != first.model {
+                        return CodexUsageRecord(timestamp: first.timestamp, occurredAt: first.occurredAt, model: norm,
+                            serviceTier: first.serviceTier, cumulative: first.cumulative, amounts: first.amounts,
+                            id: first.id, responseSeconds: first.responseSeconds, requestKey: first.requestKey,
+                            aliases: first.aliases, source: first.source)
+                    }
+                }
+                return first
+            }
+            var models = Set(copies.map(canonicalModel).filter { $0 != "未记录模型" && $0 != "未确认模型" })
+            let isAntigravity = copies.contains { $0.source == "antigravity" }
+            if isAntigravity {
+                if models == ["orchestrator-neon", "gemini-4-neon"] { models = ["orchestrator-neon"] }
+                if models == ["orchestrator-carbon", "gemini-4-carbon"] { models = ["orchestrator-carbon"] }
+            }
             let tiers = Set(copies.map { CodexTokenTier($0.serviceTier) }.filter { $0 != .unknown })
-            let conflict = models.count > 1 || copies.contains { $0.model == "未确认模型" }
+            let conflict = isAntigravity
+                ? (models.count > 1 || (models.isEmpty && copies.contains { $0.model == "未确认模型" }))
+                : (models.count > 1 || copies.contains { $0.model == "未确认模型" })
             let model = conflict ? "未确认模型" : models.first ?? "未记录模型"
-            let tierConflict = tiers.count > 1 || copies.contains { $0.serviceTier == "conflict" }
+            let tierConflict = isAntigravity
+                ? (tiers.count > 1 || (tiers.isEmpty && copies.contains { $0.serviceTier == "conflict" }))
+                : (tiers.count > 1 || copies.contains { $0.serviceTier == "conflict" })
             let tier: String? = conflict || tierConflict ? "conflict" : tiers.count == 1 ? (tiers.first == .fast ? "fast" : "default") : nil
             if conflict || tierConflict { warnings.insert("重复记录的模型或档位冲突，无法确认的费用按 $0") }
             let key = copies.compactMap(\.requestKey).first
