@@ -102,12 +102,8 @@ struct CodexUsageRecord: Codable, Equatable {
                 }
                 return first
             }
-            var models = Set(copies.map(canonicalModel).filter { $0 != "未记录模型" && $0 != "未确认模型" })
+            let models = Set(copies.map(canonicalModel).filter { $0 != "未记录模型" && $0 != "未确认模型" })
             let isAntigravity = copies.contains { $0.source == "antigravity" }
-            if isAntigravity {
-                if models == ["orchestrator-neon", "gemini-4-neon"] { models = ["orchestrator-neon"] }
-                if models == ["orchestrator-carbon", "gemini-4-carbon"] { models = ["orchestrator-carbon"] }
-            }
             let tiers = Set(copies.map { CodexTokenTier($0.serviceTier) }.filter { $0 != .unknown })
             let conflict = isAntigravity
                 ? (models.count > 1 || (models.isEmpty && copies.contains { $0.model == "未确认模型" }))

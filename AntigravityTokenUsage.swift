@@ -227,13 +227,7 @@ enum AntigravityPricing {
     }()
 
     static func rate(for model: String, at date: Date) -> Rate? {
-        let pricingModel: String
-        switch model {
-        case "orchestrator-carbon": pricingModel = "gemini-4-carbon"
-        case "orchestrator-neon", "orchestrator": pricingModel = "gemini-4-neon"
-        default: pricingModel = model
-        }
-        return scheduledRates[pricingModel]?.last(where: { date >= $0.since })?.rate ?? rates[pricingModel]
+        scheduledRates[model]?.last(where: { date >= $0.since })?.rate ?? rates[model]
     }
 
     /// Maps Antigravity placeholders, config IDs, and display names to canonical model IDs.
@@ -250,11 +244,6 @@ enum AntigravityPricing {
         if joined.contains("placeholder_m26") { return "claude-opus-4.6" }
 
         // Explicit model names
-        if joined.contains("orchestrator") {
-            if joined.contains("carbon") { return "orchestrator-carbon" }
-            if joined.contains("neon") { return "orchestrator-neon" }
-            return "orchestrator"
-        }
         if joined.contains("helium") { return "gemini-4-helium" }
         if joined.contains("hydrogen") { return "gemini-4-hydrogen" }
         if joined.contains("carbon") { return "gemini-4-carbon" }
@@ -289,6 +278,7 @@ enum AntigravityPricing {
         if joined.contains("haiku") { return "claude-haiku-5.5" }
         if joined.contains("gemini-pro") { return "gemini-3.1-pro" }
         if joined.contains("gemini-flash") { return "gemini-3-flash" }
+        if joined == "orchestrator" || joined.contains("flash-worker") { return "gemini-4-helium" }
 
         // GPT models pass through to CodexTokenPricing if present
         for candidate in candidates {
@@ -318,7 +308,7 @@ enum AntigravityPricing {
                 cacheWrite: Decimal(write) * writeRate / 1_000_000,
                 output: Decimal(amounts.output) * outRate / 1_000_000,
                 reasoning: Decimal(amounts.reasoning ?? 0) * outRate / 1_000_000,
-                serviceTiers: [model.hasPrefix("orchestrator") ? "Orchestrator（按规划模型估价）" : (isLong ? "长上下文 (>200k)" : "标准")]
+                serviceTiers: [isLong ? "长上下文 (>200k)" : "标准"]
             )
         }
         if model.hasPrefix("gpt-") {
@@ -870,10 +860,9 @@ final class AntigravityTokenUsageReader {
                                                   at: iso.date(from: "2026-12-01T00:00:00Z")!).total == 24)
         precondition(AntigravityPricing.normalizeModel(displayName: "Gemini Helium (High)", modelEnum: nil, configID: "gemini-helium") == "gemini-4-helium")
         precondition(AntigravityPricing.breakdown(model: "gemini-4-helium", amounts: carbonAmounts, at: now).total == Decimal(string: "9.00")!)
-        precondition(AntigravityPricing.normalizeModel(displayName: "Orchestrator (Neon)", modelEnum: "MODEL_PLACEHOLDER_M537", configID: "gemini-pro-orchestrator-neon") == "orchestrator-neon")
-        precondition(AntigravityPricing.normalizeModel(displayName: "Orchestrator (Carbon)", modelEnum: nil, configID: "gemini-pro-orchestrator-carbon") == "orchestrator-carbon")
-        let orchNeonCost = AntigravityPricing.breakdown(model: "orchestrator-neon", amounts: carbonAmounts, at: now)
-        precondition(orchNeonCost.total == 18 && orchNeonCost.serviceTiers.contains("Orchestrator（按规划模型估价）"))
+        precondition(AntigravityPricing.normalizeModel(displayName: "Orchestrator (Neon)", modelEnum: "MODEL_PLACEHOLDER_M537", configID: "gemini-pro-orchestrator-neon") == "gemini-4-neon")
+        precondition(AntigravityPricing.normalizeModel(displayName: "Orchestrator (Carbon)", modelEnum: nil, configID: "gemini-pro-orchestrator-carbon") == "gemini-4-carbon")
+        precondition(AntigravityPricing.normalizeModel(displayName: "Gemini Helium (Orchestrator)", modelEnum: "MODEL_PLACEHOLDER_M669", configID: "gemini-flash-worker-agy") == "gemini-4-helium")
         // Sync merge normalization & self-healing for Antigravity model upgrades
         let syncAmounts = CodexTokenAmounts(input: 1000, cached: 0, cacheWrite: 0, output: 200, reasoning: 0)
         var mergeWarnings = Set<String>()
@@ -893,13 +882,21 @@ final class AntigravityTokenUsageReader {
         let healedHelium = CodexUsageRecord.merged([poisonedHelium, normHelium], warnings: &mergeWarnings)
         precondition(healedHelium.count == 1 && healedHelium[0].model == "gemini-4-helium" && mergeWarnings.isEmpty)
         let oldOrch = CodexUsageRecord(timestamp: "2026-12-19T03:01:00Z", occurredAt: 1_797_649_260,
-                                       model: "gemini-4-neon", serviceTier: "default",
-                                       cumulative: nil, amounts: syncAmounts, source: "antigravity")
-        let newOrch = CodexUsageRecord(timestamp: "2026-12-19T03:01:00Z", occurredAt: 1_797_649_260,
                                        model: "orchestrator-neon", serviceTier: "default",
                                        cumulative: nil, amounts: syncAmounts, source: "antigravity")
+        let newOrch = CodexUsageRecord(timestamp: "2026-12-19T03:01:00Z", occurredAt: 1_797_649_260,
+                                       model: "gemini-4-neon", serviceTier: "default",
+                                       cumulative: nil, amounts: syncAmounts, source: "antigravity")
         let orchMerged = CodexUsageRecord.merged([oldOrch, newOrch], warnings: &mergeWarnings)
-        precondition(orchMerged.count == 1 && orchMerged[0].model == "orchestrator-neon" && mergeWarnings.isEmpty)
+        precondition(orchMerged.count == 1 && orchMerged[0].model == "gemini-4-neon" && mergeWarnings.isEmpty)
+        let oldWorker = CodexUsageRecord(timestamp: "2026-12-19T03:02:00Z", occurredAt: 1_797_649_320,
+                                         model: "orchestrator", serviceTier: "default",
+                                         cumulative: nil, amounts: syncAmounts, source: "antigravity")
+        let newWorker = CodexUsageRecord(timestamp: "2026-12-19T03:02:00Z", occurredAt: 1_797_649_320,
+                                         model: "gemini-4-helium", serviceTier: "default",
+                                         cumulative: nil, amounts: syncAmounts, source: "antigravity")
+        let workerMerged = CodexUsageRecord.merged([oldWorker, newWorker], warnings: &mergeWarnings)
+        precondition(workerMerged.count == 1 && workerMerged[0].model == "gemini-4-helium" && mergeWarnings.isEmpty)
         let geminiPerf = today.performance[CodexTokenUsageGroup(model: "gemini-3.1-pro", tier: .standard)]
         precondition(geminiPerf?.average == 100.0 && geminiPerf?.samples == 1)
         let claudePerf = today.performance[CodexTokenUsageGroup(model: "claude-sonnet-4.6", tier: .standard)]
