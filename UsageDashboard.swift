@@ -184,6 +184,32 @@ enum UsageDashboard {
         return nil
     }
 
+    private static func orchestrationDict(_ s: AntigravityOrchestrationStats, dateFmt: DateFormatter) -> [String: Any] {
+        let total = decimalDouble(s.totalUSD)
+        let extra = decimalDouble(s.recomputeExtraUSD)
+        return [
+            "id": s.conversationID,
+            "shortID": String(s.conversationID.prefix(8)),
+            "firstText": dateFmt.string(from: Date(timeIntervalSince1970: s.firstAt)),
+            "lastText": dateFmt.string(from: Date(timeIntervalSince1970: s.lastAt)),
+            "lastAt": s.lastAt,
+            "plannerModel": s.plannerModel,
+            "executorModel": s.executorModel,
+            "plannerSteps": s.plannerSteps,
+            "executorSteps": s.executorSteps,
+            "handoffs": s.handoffs,
+            "handoffTokens": s.handoffTokens,
+            "handoffExtraUSD": decimalDouble(s.handoffExtraUSD),
+            "cacheBreaks": s.cacheBreaks,
+            "cacheBreakTokens": s.cacheBreakTokens,
+            "cacheBreakExtraUSD": decimalDouble(s.cacheBreakExtraUSD),
+            "recomputeExtraUSD": extra,
+            "recomputeShare": total > 0 ? extra / total : 0,
+            "totalUSD": total,
+            "cacheHitRate": s.cacheHitRate
+        ]
+    }
+
     private static func serializeProvider(_ input: ProviderInput) -> [String: Any] {
         let iso = ISO8601DateFormatter()
         let dateFmt = DateFormatter()
@@ -324,6 +350,12 @@ enum UsageDashboard {
                 let endText = dateFmt.string(from: endDate)
                 let avgTokPerSec: Any = (totalSamples > 0 && weightedSeconds > 0) ? (weightedOutput / weightedSeconds) : NSNull()
                 let cacheHitRate: Double = totalAmounts.input > 0 ? Double(totalAmounts.cached ?? 0) / Double(totalAmounts.input) : 0
+                let periodStart = period.interval.start.timeIntervalSince1970
+                let periodEnd = period.interval.end.timeIntervalSince1970
+                let orchestrationPayload: [[String: Any]] = snapshot.orchestration
+                    .filter { $0.lastAt >= periodStart && $0.firstAt < periodEnd }
+                    .prefix(30)
+                    .map { orchestrationDict($0, dateFmt: dateFmt) }
 
                 periodsPayload.append([
                     "name": period.name,
@@ -348,7 +380,8 @@ enum UsageDashboard {
                     "speedSamples": totalSamples,
                     "totalRequests": totalRequests,
                     "models": modelsPayload,
-                    "daily": dailyPayload
+                    "daily": dailyPayload,
+                    "orchestration": orchestrationPayload
                 ])
             }
         }
@@ -699,6 +732,14 @@ enum UsageDashboard {
             </div>
             <div class="table-wrap" id="modelTable"></div>
           </div>
+
+          <div class="card" id="orchCard" style="display:none">
+            <div class="card-head">
+              <h2>Orchestrator 交接与缓存重算</h2>
+              <span class="hint">仅本机会话 · 重算额外费用 = 重算 Token ×（输入单价 − 缓存单价）</span>
+            </div>
+            <div class="table-wrap" id="orchTable"></div>
+          </div>
         </div>
         <div class="tooltip" id="tooltip"></div>
 
@@ -822,6 +863,37 @@ enum UsageDashboard {
           renderSpeed(period);
           renderConverter(provider, period);
           renderTable(provider, period);
+          renderOrchestration(provider, period);
+        }
+
+        function renderOrchestration(provider, period) {
+          const card = document.getElementById('orchCard');
+          const el = document.getElementById('orchTable');
+          if (!provider || provider.id !== 'antigravity') { card.style.display = 'none'; return; }
+          card.style.display = '';
+          const rows = (period && period.orchestration) || [];
+          if (!rows.length) {
+            el.innerHTML = '<div class="empty">当前区间没有使用 Orchestrator 的本机会话</div>';
+            return;
+          }
+          el.innerHTML = `
+            <table>
+              <thead><tr>
+                <th>会话</th><th>规划 / 执行</th><th>步数</th><th>缓存命中</th>
+                <th>交接</th><th>缓存失效</th><th>重算额外费用</th><th>会话估算费用</th>
+              </tr></thead>
+              <tbody>${rows.map(r => `
+                <tr title="${esc(r.id)}">
+                  <td><b>${esc(r.shortID)}</b><span class="rate-sub">${esc(r.firstText)} – ${esc(r.lastText)}</span></td>
+                  <td>${esc(r.plannerModel || '—')}<span class="rate-sub">${esc(r.executorModel || '—')}</span></td>
+                  <td>${fmtInt(r.plannerSteps)} / ${fmtInt(r.executorSteps)}</td>
+                  <td>${(r.cacheHitRate * 100).toFixed(1)}%</td>
+                  <td>${fmtInt(r.handoffs)} 次<span class="rate-sub">重算 ${fmtCompact(r.handoffTokens)} · ${fmtUSD(r.handoffExtraUSD)}</span></td>
+                  <td>${fmtInt(r.cacheBreaks)} 次<span class="rate-sub">重算 ${fmtCompact(r.cacheBreakTokens)} · ${fmtUSD(r.cacheBreakExtraUSD)}</span></td>
+                  <td><b>${fmtUSD(r.recomputeExtraUSD)}</b><span class="rate-sub">占 ${(r.recomputeShare * 100).toFixed(1)}%</span></td>
+                  <td>${fmtUSD(r.totalUSD)}</td>
+                </tr>`).join('')}</tbody>
+            </table>`;
         }
 
         function renderKPIs(period) {
@@ -1338,6 +1410,7 @@ enum UsageDashboard {
           const period = currentPeriod(provider);
           renderConverter(provider, period);
           renderTable(provider, period);
+          renderOrchestration(provider, period);
         });
         document.querySelectorAll('#codexTierToggle button').forEach(btn => btn.onclick = () => {
           state.codexFastTarget = btn.dataset.fast === '1';
@@ -1345,6 +1418,7 @@ enum UsageDashboard {
           const period = currentPeriod(provider);
           renderConverter(provider, period);
           renderTable(provider, period);
+          renderOrchestration(provider, period);
         });
         document.querySelectorAll('#priceFilterTabs button').forEach(btn => btn.onclick = () => {
           state.priceFilter = btn.dataset.filter;

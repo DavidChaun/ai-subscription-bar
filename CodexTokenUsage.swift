@@ -213,6 +213,7 @@ struct CodexTokenUsageSnapshot {
     var syncMessage: String?
     var usageWarnings: [String] = []
     var previousQuotaCycle: CodexQuotaCycle?
+    var orchestration: [AntigravityOrchestrationStats] = []
 }
 
 enum CodexTokenUsageError: LocalizedError {

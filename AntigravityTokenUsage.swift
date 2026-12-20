@@ -319,6 +319,104 @@ enum AntigravityPricing {
     }
 }
 
+// MARK: - Orchestrator Hand-off / Cache Recompute Stats
+
+enum AntigravityOrchestrationRole: String {
+    case planner, executor
+
+    static func detect(displayName: String?, configID: String?) -> AntigravityOrchestrationRole? {
+        let cfg = (configID ?? "").lowercased()
+        let name = (displayName ?? "").lowercased()
+        if cfg.contains("orchestrator") || name.hasPrefix("orchestrator") { return .planner }
+        if cfg.contains("flash-worker") || cfg.hasSuffix("-worker") || cfg.contains("-worker-")
+            || name.contains("(orchestrator)") { return .executor }
+        return nil
+    }
+}
+
+/// Per-conversation Orchestrator statistics (local conversations only).
+/// - Hand-off: the planner/executor role changes between consecutive calls; the uncached input
+///   of the first call after the switch is the context that had to be re-processed.
+/// - Cache break: same role as the previous call, but the cache read dropped below half of that
+///   role's previous context (and the previous context was at least `cacheBreakMinContext`).
+/// Extra USD = re-processed tokens × (input rate − cached rate), i.e. the cost above a cache hit.
+struct AntigravityOrchestrationStats {
+    static let cacheBreakMinContext: Int64 = 20_000
+
+    let conversationID: String
+    var firstAt: Double = 0
+    var lastAt: Double = 0
+    var plannerModel = ""
+    var executorModel = ""
+    var plannerSteps = 0
+    var executorSteps = 0
+    var handoffs = 0
+    var handoffTokens: Int64 = 0
+    var handoffExtraUSD: Decimal = 0
+    var cacheBreaks = 0
+    var cacheBreakTokens: Int64 = 0
+    var cacheBreakExtraUSD: Decimal = 0
+    var totalUSD: Decimal = 0
+    var inputTokens: Int64 = 0
+    var cachedTokens: Int64 = 0
+
+    init(conversationID: String) { self.conversationID = conversationID }
+
+    var cacheHitRate: Double { inputTokens > 0 ? Double(cachedTokens) / Double(inputTokens) : 0 }
+    var recomputeExtraUSD: Decimal { handoffExtraUSD + cacheBreakExtraUSD }
+
+    static func analyze(conversationID: String, turns: [AntigravityTokenUsageReader.TurnRecord]) -> AntigravityOrchestrationStats? {
+        guard turns.contains(where: { $0.role != nil }) else { return nil }
+        var stats = AntigravityOrchestrationStats(conversationID: conversationID)
+        var previousRole: AntigravityOrchestrationRole?
+        var lastContext: [AntigravityOrchestrationRole: Int64] = [:]
+        for turn in turns {
+            guard let role = turn.role else {
+                previousRole = nil
+                continue
+            }
+            let date = Date(timeIntervalSince1970: turn.occurredAt)
+            let amounts = turn.amounts
+            let cached = amounts.cached ?? 0
+            let uncached = max(0, amounts.input - cached - (amounts.cacheWrite ?? 0))
+            let extraPerToken: Decimal
+            if let rate = AntigravityPricing.rate(for: turn.model, at: date) {
+                extraPerToken = max(0, rate.input - rate.cached) / 1_000_000
+            } else {
+                extraPerToken = 0
+            }
+
+            if stats.firstAt == 0 || turn.occurredAt < stats.firstAt { stats.firstAt = turn.occurredAt }
+            stats.lastAt = max(stats.lastAt, turn.occurredAt)
+            switch role {
+            case .planner:
+                stats.plannerSteps += 1
+                if stats.plannerModel.isEmpty { stats.plannerModel = turn.model }
+            case .executor:
+                stats.executorSteps += 1
+                if stats.executorModel.isEmpty { stats.executorModel = turn.model }
+            }
+            stats.inputTokens += amounts.input
+            stats.cachedTokens += cached
+            stats.totalUSD += AntigravityPricing.breakdown(model: turn.model, amounts: amounts, at: date).total
+
+            if let previousRole, previousRole != role {
+                stats.handoffs += 1
+                stats.handoffTokens += uncached
+                stats.handoffExtraUSD += Decimal(uncached) * extraPerToken
+            } else if previousRole == role, let prev = lastContext[role],
+                      prev >= cacheBreakMinContext, cached * 2 < prev {
+                stats.cacheBreaks += 1
+                stats.cacheBreakTokens += uncached
+                stats.cacheBreakExtraUSD += Decimal(uncached) * extraPerToken
+            }
+            lastContext[role] = amounts.input
+            previousRole = role
+        }
+        return stats
+    }
+}
+
 // MARK: - Antigravity Local SQLite Token Usage Reader
 
 final class AntigravityTokenUsageReader {
@@ -333,6 +431,7 @@ final class AntigravityTokenUsageReader {
         let model: String
         let amounts: CodexTokenAmounts
         let responseSeconds: Double?
+        var role: AntigravityOrchestrationRole? = nil
     }
 
     private struct StepTiming {
@@ -345,6 +444,7 @@ final class AntigravityTokenUsageReader {
         let modified: Date?
         let turns: [TurnRecord]
         let skipped: Int
+        let orchestration: AntigravityOrchestrationStats?
     }
 
     private let conversationDirs: [URL]
@@ -424,7 +524,10 @@ final class AntigravityTokenUsageReader {
                 }
                 do {
                     let parsed = try parseConversationDB(url, fallbackTimestamp: (latestMod ?? now).timeIntervalSince1970)
-                    cache[url.path] = CachedDB(size: combinedSize, modified: latestMod, turns: parsed.turns, skipped: parsed.skipped)
+                    let orchestration = AntigravityOrchestrationStats.analyze(
+                        conversationID: url.deletingPathExtension().lastPathComponent, turns: parsed.turns)
+                    cache[url.path] = CachedDB(size: combinedSize, modified: latestMod, turns: parsed.turns,
+                                               skipped: parsed.skipped, orchestration: orchestration)
                 } catch {
                     unreadable += 1
                 }
@@ -514,6 +617,13 @@ final class AntigravityTokenUsageReader {
         )
         snapshot.devices = shared?.devices ?? []
         snapshot.syncMessage = shared?.message
+        var orchestrationByConversation: [String: AntigravityOrchestrationStats] = [:]
+        for db in cache.values {
+            guard let stats = db.orchestration else { continue }
+            if let existing = orchestrationByConversation[stats.conversationID], existing.lastAt >= stats.lastAt { continue }
+            orchestrationByConversation[stats.conversationID] = stats
+        }
+        snapshot.orchestration = orchestrationByConversation.values.sorted { $0.lastAt > $1.lastAt }
         return snapshot
     }
 
@@ -533,11 +643,14 @@ final class AntigravityTokenUsageReader {
         }
 
         var db: OpaquePointer?
-        let openStatus = sqlite3_open_v2(copiedDB.path, &db, SQLITE_OPEN_READONLY, nil)
+        // Open the private temp copy read-write: closed conversations are WAL-mode DBs without
+        // `-shm`/`-wal` sidecars, and a read-only connection cannot create the shm index, so every
+        // query would fail ("unable to open database file") and the conversation would read as empty.
+        let openStatus = sqlite3_open_v2(copiedDB.path, &db, SQLITE_OPEN_READWRITE, nil)
         if openStatus != SQLITE_OK {
             if let db { sqlite3_close(db) }
             db = nil
-            guard sqlite3_open_v2(copiedDB.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, db != nil else {
+            guard sqlite3_open_v2(copiedDB.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, db != nil else {
                 if let db { sqlite3_close(db) }
                 throw GoogleQuotaError.parse("无法读取 \(dbURL.lastPathComponent)")
             }
@@ -569,7 +682,7 @@ final class AntigravityTokenUsageReader {
 
         // 2. Read `gen_metadata (idx, data)`
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT idx, data FROM gen_metadata", -1, &stmt, nil) == SQLITE_OK else {
+        guard sqlite3_prepare_v2(db, "SELECT idx, data FROM gen_metadata ORDER BY idx", -1, &stmt, nil) == SQLITE_OK else {
             // Empty or non-conversation DB without gen_metadata
             return ([], 0)
         }
@@ -755,7 +868,9 @@ final class AntigravityTokenUsageReader {
         // Field 4 (`genUUID`) is shared across all tool-loop calls in the same user turn;
         // deduplicate by per-request `responseID` (falling back to file + row index).
         let dedupKey = responseID.map { "\(fileTag):\($0)" } ?? "\(fileTag):row:\(rowIndex)"
-        return TurnRecord(dedupKey: dedupKey, occurredAt: occurredAt, model: model, amounts: amounts, responseSeconds: validResponseSeconds)
+        return TurnRecord(dedupKey: dedupKey, occurredAt: occurredAt, model: model, amounts: amounts,
+                          responseSeconds: validResponseSeconds,
+                          role: AntigravityOrchestrationRole.detect(displayName: displayName, configID: configID))
     }
 
     // MARK: Self-Test
@@ -897,6 +1012,29 @@ final class AntigravityTokenUsageReader {
                                          cumulative: nil, amounts: syncAmounts, source: "antigravity")
         let workerMerged = CodexUsageRecord.merged([oldWorker, newWorker], warnings: &mergeWarnings)
         precondition(workerMerged.count == 1 && workerMerged[0].model == "gemini-4-helium" && mergeWarnings.isEmpty)
+        // Orchestrator hand-off & cache-break detection
+        precondition(AntigravityOrchestrationRole.detect(displayName: "Orchestrator (Neon)", configID: "gemini-pro-orchestrator-neon") == .planner)
+        precondition(AntigravityOrchestrationRole.detect(displayName: "Gemini Helium (Orchestrator)", configID: "gemini-flash-worker-agy") == .executor)
+        precondition(AntigravityOrchestrationRole.detect(displayName: "Gemini 4 Neon (Medium)", configID: "gemini-4-neon") == nil)
+        func orchTurn(_ i: Int, _ model: String, _ role: AntigravityOrchestrationRole?, input: Int64, cached: Int64) -> TurnRecord {
+            TurnRecord(dedupKey: "orch:\(i)", occurredAt: now.timeIntervalSince1970 - Double(100 - i), model: model,
+                       amounts: CodexTokenAmounts(input: input, cached: cached, cacheWrite: 0, output: 100, reasoning: 0),
+                       responseSeconds: nil, role: role)
+        }
+        let orchTurns = [
+            orchTurn(0, "gemini-4-neon", .planner, input: 14_000, cached: 0),
+            orchTurn(1, "gemini-4-neon", .planner, input: 30_000, cached: 25_000),
+            orchTurn(2, "gemini-4-helium", .executor, input: 150_000, cached: 0),          // hand-off
+            orchTurn(3, "gemini-4-helium", .executor, input: 160_000, cached: 150_000),
+            orchTurn(4, "gemini-4-helium", .executor, input: 220_000, cached: 13_673)       // cache break
+        ]
+        let orch = AntigravityOrchestrationStats.analyze(conversationID: "conv-orch", turns: orchTurns)!
+        precondition(orch.plannerSteps == 2 && orch.executorSteps == 3)
+        precondition(orch.plannerModel == "gemini-4-neon" && orch.executorModel == "gemini-4-helium")
+        precondition(orch.handoffs == 1 && orch.handoffTokens == 150_000)
+        precondition(orch.handoffExtraUSD == Decimal(string: "0.21375")!, "handoff extra \(orch.handoffExtraUSD)")
+        precondition(orch.cacheBreaks == 1 && orch.cacheBreakTokens == 206_327)
+        precondition(AntigravityOrchestrationStats.analyze(conversationID: "plain", turns: [orchTurn(0, "gemini-4-neon", nil, input: 1000, cached: 0)]) == nil)
         let geminiPerf = today.performance[CodexTokenUsageGroup(model: "gemini-3.1-pro", tier: .standard)]
         precondition(geminiPerf?.average == 100.0 && geminiPerf?.samples == 1)
         let claudePerf = today.performance[CodexTokenUsageGroup(model: "claude-sonnet-4.6", tier: .standard)]
