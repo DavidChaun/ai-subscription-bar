@@ -447,7 +447,7 @@ final class AntigravityTokenUsageReader {
         let orchestration: AntigravityOrchestrationStats?
     }
 
-    private let conversationDirs: [URL]
+    private let fixedConversationDirs: [URL]?
     private var cache: [String: CachedDB] = [:]
     private let iso: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
@@ -456,16 +456,69 @@ final class AntigravityTokenUsageReader {
     }()
 
     init(conversationDirs: [URL]? = nil) {
-        if let conversationDirs {
-            self.conversationDirs = conversationDirs
-        } else {
-            let home = FileManager.default.homeDirectoryForCurrentUser
-            self.conversationDirs = [
-                home.appendingPathComponent(".gemini/antigravity/conversations"),
-                home.appendingPathComponent(".gemini/antigravity-cli/conversations"),
-                home.appendingPathComponent(".gemini/antigravity-ide/conversations")
-            ]
+        self.fixedConversationDirs = conversationDirs
+    }
+
+    static func defaultConversationDirs(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        fileManager: FileManager = .default
+    ) -> [URL] {
+        var result: [URL] = []
+        var seen = Set<String>()
+        func add(_ url: URL) {
+            let key = url.standardizedFileURL.path
+            if seen.insert(key).inserted {
+                result.append(url)
+            }
         }
+        func isDirectory(_ url: URL) -> Bool {
+            var isDir: ObjCBool = false
+            return fileManager.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+        }
+
+        // Standard ~/.gemini/antigravity* conversation directories (App, CLI, IDE, ACP, profiles)
+        let geminiRoot = home.appendingPathComponent(".gemini", isDirectory: true)
+        for name in ["antigravity", "antigravity-cli", "antigravity-ide"] {
+            add(geminiRoot.appendingPathComponent(name).appendingPathComponent("conversations", isDirectory: true))
+        }
+        if let entries = try? fileManager.contentsOfDirectory(
+            at: geminiRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+            where entry.lastPathComponent.hasPrefix("antigravity") && isDirectory(entry) {
+                let conv = entry.appendingPathComponent("conversations", isDirectory: true)
+                if isDirectory(conv) { add(conv) }
+            }
+        }
+
+        // T3 Code isolated Antigravity provider instances:
+        // ~/.t3/userdata/providers/antigravity/<instance>/<variant>/conversations (e.g. antigravity-acp)
+        let t3Root = home.appendingPathComponent(".t3/userdata/providers/antigravity", isDirectory: true)
+        if let instances = try? fileManager.contentsOfDirectory(
+            at: t3Root,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for instance in instances.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+            where isDirectory(instance) {
+                let directConv = instance.appendingPathComponent("conversations", isDirectory: true)
+                if isDirectory(directConv) { add(directConv) }
+                if let subdirs = try? fileManager.contentsOfDirectory(
+                    at: instance,
+                    includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    for subdir in subdirs.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+                    where isDirectory(subdir) {
+                        let conv = subdir.appendingPathComponent("conversations", isDirectory: true)
+                        if isDirectory(conv) { add(conv) }
+                    }
+                }
+            }
+        }
+        return result
     }
 
     func read(now: Date = Date(), timeZone: TimeZone = .current,
@@ -497,7 +550,8 @@ final class AntigravityTokenUsageReader {
         var unreadable = 0
         var foundAnyDB = false
 
-        for dir in conversationDirs {
+        let activeConversationDirs = fixedConversationDirs ?? Self.defaultConversationDirs()
+        for dir in activeConversationDirs {
             guard fm.fileExists(atPath: dir.path) else { continue }
             guard let entries = try? fm.contentsOfDirectory(
                 at: dir,
@@ -1039,6 +1093,29 @@ final class AntigravityTokenUsageReader {
         precondition(geminiPerf?.average == 100.0 && geminiPerf?.samples == 1)
         let claudePerf = today.performance[CodexTokenUsageGroup(model: "claude-sonnet-4.6", tier: .standard)]
         precondition(claudePerf?.average == 50.0 && claudePerf?.samples == 1)
+
+        // Dynamic discovery across ~/.gemini/antigravity* and T3 Code isolated provider instances
+        let fakeHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agy-discovery-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: fakeHome) }
+        let fm = FileManager.default
+        let expectedExtra = [
+            fakeHome.appendingPathComponent(".gemini/antigravity-acp/conversations", isDirectory: true),
+            fakeHome.appendingPathComponent(".t3/userdata/providers/antigravity/inst-1/antigravity-acp/conversations", isDirectory: true),
+            fakeHome.appendingPathComponent(".t3/userdata/providers/antigravity/inst-2/conversations", isDirectory: true)
+        ]
+        let ignoredDir = fakeHome.appendingPathComponent(".gemini/other/conversations", isDirectory: true)
+        for dir in expectedExtra + [ignoredDir] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let discovered = Set(defaultConversationDirs(home: fakeHome).map { $0.standardizedFileURL.path })
+        precondition(discovered.contains(fakeHome.appendingPathComponent(".gemini/antigravity/conversations").standardizedFileURL.path))
+        precondition(discovered.contains(fakeHome.appendingPathComponent(".gemini/antigravity-cli/conversations").standardizedFileURL.path))
+        precondition(discovered.contains(fakeHome.appendingPathComponent(".gemini/antigravity-ide/conversations").standardizedFileURL.path))
+        for dir in expectedExtra {
+            precondition(discovered.contains(dir.standardizedFileURL.path), "Missing discovered dir: \(dir.path)")
+        }
+        precondition(!discovered.contains(ignoredDir.standardizedFileURL.path))
 
         if let bundled = AntigravitySessionInspectorPlugin.bundledSourceURL() {
             let pluginTemp = FileManager.default.temporaryDirectory
